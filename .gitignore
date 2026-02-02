@@ -14,8 +14,8 @@ env/
 .vscode/
 
 #public
-public/*.mp3
-public/hypothesis.txt
-public/reference.txt
-public/reference2.txt
-public/reference3.txt
+Voice Assistant/public/*.mp3
+Voice Assistant/public/hypothesis.txt
+Voice Assistant/public/reference.txt
+Voice Assistant/public/reference2.txt
+Voice Assistant/public/reference3.txt
