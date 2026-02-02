@@ -1,0 +1,21 @@
+#python
+__pycache__/
+*.pyc
+
+#virtual environment
+speech_to_text_env/
+text_to_speech_env/
+venv/
+.venv/
+env/
+.env/
+
+#VS Code
+.vscode/
+
+#public
+public/*.mp3
+public/hypothesis.txt
+public/reference.txt
+public/reference2.txt
+public/reference3.txt
