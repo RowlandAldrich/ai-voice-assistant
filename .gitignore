@@ -19,3 +19,6 @@ Voice Assistant/public/hypothesis.txt
 Voice Assistant/public/reference.txt
 Voice Assistant/public/reference2.txt
 Voice Assistant/public/reference3.txt
+
+#database environment
+Voice Assistant/*.env

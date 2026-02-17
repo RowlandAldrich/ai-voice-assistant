@@ -21,8 +21,11 @@ PIPER_SAMPLE_RATE = 22050
 OLLAMA_URL = "http://localhost:11434/api/generate"
 OLLAMA_MODEL = "llama3:8b-instruct-q4_K_M"
 
+# --- Tool Calling ---
+USE_TOOLS = True
+
 # --- Restaurant ---
-RESTAURANT_NAME = "Gordon Ramsay's Hell's Kitchen"
+RESTAURANT_NAME = "Gourmet Bistro"
 ASSISTANT_NAME = "Bob"
 
 # --- Identity File ---

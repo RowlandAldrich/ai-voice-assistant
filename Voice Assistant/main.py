@@ -1,6 +1,7 @@
 import webrtcvad
 
-from config import VAD_MODE, RESTAURANT_NAME, ASSISTANT_NAME, MEMORY_MAX_MESSAGES
+from dotenv import load_dotenv
+from config import VAD_MODE, RESTAURANT_NAME, ASSISTANT_NAME, MEMORY_MAX_MESSAGES, USE_TOOLS
 from identity import load_identity, build_prompt
 from audio_io import AudioInput
 from vad import vad_collector
@@ -49,9 +50,9 @@ def main():
 
             add_user(memory, user_text)
 
-            prompt = build_prompt(identity_text, user_text, history_block)
+            prompt = build_prompt(identity_text, user_text, history_block, use_tools=USE_TOOLS)
 
-            full_response = stream_and_collect(prompt, on_sentence=tts.speak)
+            full_response = stream_and_collect(prompt, on_sentence=tts.speak, use_tools=USE_TOOLS)
 
             add_assistant(memory, full_response)
 
