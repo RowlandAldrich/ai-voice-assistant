@@ -11,7 +11,7 @@ def create_customer(first_name, last_name, phone, email):
 
 def get_customer_by_phone(phone):
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT * FROM customers WHERE phone = %s", (phone))
+        cur.execute("SELECT * FROM customers WHERE phone = %s", (phone,))
         return cur.fetchone()
 
 def get_or_create_customer(first_name, last_name, phone, email):

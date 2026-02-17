@@ -27,12 +27,12 @@ def update_order_status(order_id, status):
 
 def get_order_with_items(order_id):
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT * FROM orders WHERE id=%s", (order_id))
+        cur.execute("SELECT * FROM orders WHERE id=%s", (order_id,))
         order = cur.fetchone()
         if not order:
             raise ValueError("Order not found")
 
-        cur.execute("SELECT * FROM order_items WHERE order_id=%s ORDER BY id ASC", (order_id))
+        cur.execute("SELECT * FROM order_items WHERE order_id=%s ORDER BY id ASC", (order_id,))
         items = list(cur.fetchall())
 
     return {"order": order, "items": items}
