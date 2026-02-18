@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime, timedelta
 from db.connection import get_conn
 from db.tables import find_available_table
@@ -18,29 +19,39 @@ Wait for the TOOL_RESULT before continuing your response.
 
 Available tools:
 
-1. check_availability
+1. parse_date
+   - Description: Convert natural language date phrases to YYYY-MM-DD format. Use this FIRST when customer says "tomorrow", "friday", "next monday", etc.
+   - Args:
+       phrase (str): The date phrase from the customer (e.g., "tomorrow", "friday", "next monday")
+
+2. parse_time
+   - Description: Convert natural language time to HH:MM format. Use this FIRST when customer says "8pm", "8 o'clock", "noon", etc.
+   - Args:
+       phrase (str): The time phrase from the customer (e.g., "8pm", "8 o'clock", "noon")
+
+3. check_availability
    - Description: Check if a table is available for a given date, time and party size.
    - Args:
-       date (str): Date in YYYY-MM-DD format
-       time (str): Time in HH:MM format (24h)
+       date (str): Date in YYYY-MM-DD format (use parse_date first if needed)
+       time (str): Time in HH:MM format 24h (use parse_time first if needed)
        guests (int): Number of guests
 
-2. make_reservation
+4. make_reservation
    - Description: Create and confirm a table reservation for a customer.
    - Args:
        first_name (str): Customer first name
        last_name (str): Customer last name
        phone (str): Customer phone number
-       date (str): Date in YYYY-MM-DD format
-       time (str): Time in HH:MM format (24h)
+       date (str): Date in YYYY-MM-DD format (use parse_date first if needed)
+       time (str): Time in HH:MM format 24h (use parse_time first if needed)
        guests (int): Number of guests
 
-3. get_reservation_by_phone
+5. get_reservation_by_phone
    - Description: Look up an existing reservation by customer phone number.
    - Args:
        phone (str): Customer phone number
 
-4. place_order
+6. place_order
    - Description: Place a food/drink order for a customer.
    - Args:
        first_name (str): Customer first name
@@ -49,7 +60,7 @@ Available tools:
        order_type (str): "dine_in" or "takeaway"
        items (list): List of objects with keys: item_name (str), quantity (int), special_instructions (str)
 
-5. get_menu
+7. get_menu
    - Description: Retrieve the current restaurant menu.
    - Args: (none required — pass empty object {})
 """
@@ -64,7 +75,11 @@ def dispatch_tool(tool_name, args):
     that gets injected back into the LLM prompt as TOOL_RESULT.
     """
     try:
-        if tool_name == "check_availability":
+        if tool_name == "parse_date":
+            return _parse_natural_date(**args)
+        elif tool_name == "parse_time":
+            return _parse_natural_time(**args)
+        elif tool_name == "check_availability":
             return _check_availability(**args)
         elif tool_name == "make_reservation":
             return _make_reservation(**args)
@@ -82,6 +97,136 @@ def dispatch_tool(tool_name, args):
 
 # ---------------------------------------------------------------------------
 # TOOL IMPLEMENTATIONS
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# DATETIME PARSING TOOLS
+# ---------------------------------------------------------------------------
+
+def _parse_natural_date(phrase):
+    """
+    Convert natural language date phrases to YYYY-MM-DD format.
+    Examples: "tomorrow", "friday", "next monday"
+    """
+
+    phrase = phrase.strip()
+
+    try:
+        datetime.strptime(phrase, "%Y-%m-%d")
+        return phrase
+    except ValueError:
+        pass
+
+    phrase = phrase.lower().strip()
+    today = datetime.now()
+    
+    # Handle "today"
+    if phrase == "today":
+        return today.strftime("%Y-%m-%d")
+    
+    # Handle "tomorrow"
+    if phrase == "tomorrow":
+        return (today + timedelta(days=1)).strftime("%Y-%m-%d")
+    
+    # Handle "day after tomorrow"
+    if "day after tomorrow" in phrase:
+        return (today + timedelta(days=2)).strftime("%Y-%m-%d")
+    
+    # Handle day names: "monday", "tuesday", etc.
+    weekdays = {
+        "monday": 0, "mon": 0,
+        "tuesday": 1, "tue": 1, "tues": 1,
+        "wednesday": 2, "wed": 2,
+        "thursday": 3, "thu": 3, "thur": 3, "thurs": 3,
+        "friday": 4, "fri": 4,
+        "saturday": 5, "sat": 5,
+        "sunday": 6, "sun": 6
+    }
+    
+    for day_name, target_weekday in weekdays.items():
+        if day_name in phrase:
+            current_weekday = today.weekday()
+            days_ahead = target_weekday - current_weekday
+            
+            # If the day already passed this week, go to next week
+            if days_ahead <= 0:
+                days_ahead += 7
+            
+            # Handle "next [day]" explicitly
+            if "next" in phrase:
+                days_ahead += 7
+            
+            target_date = today + timedelta(days=days_ahead)
+            return target_date.strftime("%Y-%m-%d")
+    
+    # If we can't parse it, return an error message
+    return f"ERROR: Could not parse date from '{phrase}'. Please ask the customer for a specific date."
+
+
+def _parse_natural_time(phrase):
+    """
+    Convert natural language time to HH:MM format.
+    Examples: "8pm", "8 o'clock", "8:30pm", "20:00", "noon", "midnight"
+    """
+
+    phrase = phrase.strip()
+    try:
+        datetime.strptime(phrase, "%H:%M")
+        return phrase
+    except ValueError:
+        pass
+
+    phrase = phrase.lower().strip()
+    
+    # Handle special cases
+    if "noon" in phrase or phrase == "12":
+        return "12:00"
+    if "midnight" in phrase:
+        return "00:00"
+    
+    # Pattern 1: HH:MM format (24-hour or with am/pm)
+    match = re.search(r'(\d{1,2}):(\d{2})\s*(am|pm)?', phrase)
+    if match:
+        hour = int(match.group(1))
+        minute = int(match.group(2))
+        period = match.group(3)
+        
+        if period == "pm" and hour < 12:
+            hour += 12
+        elif period == "am" and hour == 12:
+            hour = 0
+        
+        return f"{hour:02d}:{minute:02d}"
+    
+    # Pattern 2: Just hour with am/pm (e.g., "8pm", "8 pm", "8 o'clock pm")
+    match = re.search(r'(\d{1,2})\s*(?:o\'?clock)?\s*(am|pm)', phrase)
+    if match:
+        hour = int(match.group(1))
+        period = match.group(2)
+        
+        if period == "pm" and hour < 12:
+            hour += 12
+        elif period == "am" and hour == 12:
+            hour = 0
+        
+        return f"{hour:02d}:00"
+    
+    # Pattern 3: Just a number without am/pm - assume evening (17:00-23:00) if < 12
+    match = re.search(r'(\d{1,2})', phrase)
+    if match:
+        hour = int(match.group(1))
+        
+        # Heuristic: 5-11 without am/pm likely means PM for dinner reservations
+        if 5 <= hour <= 11:
+            hour += 12
+        
+        if 0 <= hour <= 23:
+            return f"{hour:02d}:00"
+    
+    return f"ERROR: Could not parse time from '{phrase}'. Please ask the customer to specify AM or PM."
+
+# ---------------------------------------------------------------------------
+# DATETIME PARSING TOOLS
 # ---------------------------------------------------------------------------
 
 def _check_availability(date, time, guests):
