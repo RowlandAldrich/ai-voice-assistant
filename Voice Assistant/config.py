@@ -9,7 +9,7 @@ VAD_MODE = 2
 PADDING_MS = 700
 RATIO = 0.75
 
-ASR_MODEL_SIZE = "large-v2"
+ASR_MODEL_SIZE = "medium"
 ASR_LANGUAGE = "en"
 
 # --- PIPER ---

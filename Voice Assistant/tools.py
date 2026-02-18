@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from db.connection import get_conn
 from db.tables import find_available_table
 from db.customers import get_or_create_customer, get_customer_by_phone
-from db.reservations import create_reservation_draft, confirm_reservation
+from db.reservations import create_reservation_draft, confirm_reservation, update_reservation, cancel_reservation
 from db.orders import create_order, add_order_item, update_order_status
 
 # ---------------------------------------------------------------------------
@@ -51,7 +51,20 @@ Available tools:
    - Args:
        phone (str): Customer phone number
 
-6. place_order
+6. update_reservation
+   - Description: Modify an existing reservation's date, time, or guest count. Use the customer's phone number.
+   - Args:
+       phone (str): Customer phone number
+       date (str): New date in YYYY-MM-DD format (optional, omit to keep current date)
+       time (str): New time in HH:MM format 24h (optional, omit to keep current time)
+       guests (int): New number of guests (optional, omit to keep current guest count)
+
+7. cancel_reservation
+   - Description: Cancel an existing reservation. Use the customer's phone number.
+   - Args:
+       phone (str): Customer phone number
+
+8. place_order
    - Description: Place a food/drink order for a customer.
    - Args:
        first_name (str): Customer first name
@@ -60,7 +73,7 @@ Available tools:
        order_type (str): "dine_in" or "takeaway"
        items (list): List of objects with keys: item_name (str), quantity (int), special_instructions (str)
 
-7. get_menu
+9. get_menu
    - Description: Retrieve the current restaurant menu.
    - Args: (none required — pass empty object {})
 """
@@ -85,6 +98,10 @@ def dispatch_tool(tool_name, args):
             return _make_reservation(**args)
         elif tool_name == "get_reservation_by_phone":
             return _get_reservation_by_phone(**args)
+        elif tool_name == "update_reservation":
+            return _update_reservation(**args)
+        elif tool_name == "cancel_reservation":
+            return _cancel_reservation(**args)
         elif tool_name == "place_order":
             return _place_order(**args)
         else:
@@ -305,6 +322,98 @@ def _get_reservation_by_phone(phone):
         )
     return "\n".join(lines)
 
+
+def _update_reservation(phone, date=None, time=None, guests=None):
+    """Update an existing reservation by phone number."""
+    from datetime import timedelta
+    
+    # Look up the customer and their reservation
+    customer = get_customer_by_phone(phone)
+    if not customer:
+        return f"ERROR: No customer found with phone {phone}."
+    
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT * FROM reservations 
+               WHERE customer_id = %s 
+               AND status NOT IN ('cancelled', 'no_show', 'completed')
+               ORDER BY start_at ASC 
+               LIMIT 1""",
+            (customer["id"],)
+        )
+        reservation = cur.fetchone()
+    
+    if not reservation:
+        return f"ERROR: No active reservation found for {customer['first_name']} {customer['last_name']}."
+    
+    # Build datetime objects if date/time provided
+    start_at = None
+    end_at = None
+    
+    if date or time:
+        # Use provided values or keep existing ones
+        use_date = date if date else reservation["start_at"].strftime("%Y-%m-%d")
+        use_time = time if time else reservation["start_at"].strftime("%H:%M")
+        
+        try:
+            start_at = datetime.fromisoformat(f"{use_date}T{use_time}:00")
+            end_at = start_at + timedelta(hours=2)
+        except ValueError:
+            return "ERROR: Invalid date or time format. Use YYYY-MM-DD and HH:MM."
+    
+    try:
+        updated = update_reservation(
+            reservation_id=reservation["id"],
+            start_at=start_at,
+            end_at=end_at,
+            guests=int(guests) if guests else None
+        )
+        
+        # Look up table number for confirmation
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT table_number FROM tables WHERE id = %s", (updated["table_id"],))
+            tbl = cur.fetchone()
+        table_number = tbl["table_number"] if tbl else updated["table_id"]
+        
+        return (
+            f"UPDATED: Reservation #{updated['id']} has been updated. "
+            f"New details: {updated['start_at'].strftime('%Y-%m-%d %H:%M')}, "
+            f"{updated['number_of_guests']} guests, table #{table_number}."
+        )
+    except ValueError as e:
+        return f"ERROR: {str(e)}"
+
+
+def _cancel_reservation(phone):
+    """Cancel an existing reservation by phone number."""
+    # Look up the customer and their reservation
+    customer = get_customer_by_phone(phone)
+    if not customer:
+        return f"ERROR: No customer found with phone {phone}."
+    
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT * FROM reservations 
+               WHERE customer_id = %s 
+               AND status NOT IN ('cancelled', 'no_show', 'completed')
+               ORDER BY start_at ASC 
+               LIMIT 1""",
+            (customer["id"],)
+        )
+        reservation = cur.fetchone()
+    
+    if not reservation:
+        return f"ERROR: No active reservation found for {customer['first_name']} {customer['last_name']}."
+    
+    try:
+        cancelled = cancel_reservation(reservation["id"])
+        return (
+            f"CANCELLED: Reservation #{cancelled['id']} for {customer['first_name']} {customer['last_name']} "
+            f"on {cancelled['start_at'].strftime('%Y-%m-%d %H:%M')} has been cancelled."
+        )
+    except ValueError as e:
+        return f"ERROR: {str(e)}"
+    
 
 def _place_order(first_name, last_name, phone, order_type, items):
     customer = get_or_create_customer(first_name, last_name, phone)

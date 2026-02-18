@@ -4,7 +4,7 @@ import re
 def normalize_phone(phone):
     """
     Remove all non-digit characters from phone number.
-      "07-36-71-58-33" -> "0736715833"
+    ex.: "07-36-71-58-33" -> "0736715833"
     """
     return re.sub(r'\D', '', phone)
 
