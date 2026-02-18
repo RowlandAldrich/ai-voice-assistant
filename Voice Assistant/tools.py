@@ -31,7 +31,6 @@ Available tools:
        first_name (str): Customer first name
        last_name (str): Customer last name
        phone (str): Customer phone number
-       email (str): Customer email address (use empty string if not provided)
        date (str): Date in YYYY-MM-DD format
        time (str): Time in HH:MM format (24h)
        guests (int): Number of guests
@@ -103,13 +102,13 @@ def _check_availability(date, time, guests):
         return f"UNAVAILABLE: No tables available on {date} at {time} for {guests} guests."
 
 
-def _make_reservation(first_name, last_name, phone, email, date, time, guests):
+def _make_reservation(first_name, last_name, phone, date, time, guests):
     try:
         start_at = datetime.fromisoformat(f"{date}T{time}:00")
     except ValueError:
         return "ERROR: Invalid date or time format. Use YYYY-MM-DD and HH:MM."
 
-    customer = get_or_create_customer(first_name, last_name, phone, email or "")
+    customer = get_or_create_customer(first_name, last_name, phone)
 
     try:
         reservation = create_reservation_draft(
@@ -163,7 +162,7 @@ def _get_reservation_by_phone(phone):
 
 
 def _place_order(first_name, last_name, phone, order_type, items):
-    customer = get_or_create_customer(first_name, last_name, phone, "")
+    customer = get_or_create_customer(first_name, last_name, phone)
     order = create_order(customer_id=customer["id"], order_type=order_type, status="draft")
 
     item_lines = []

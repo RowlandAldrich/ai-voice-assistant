@@ -1,10 +1,9 @@
-from typing import Optional, Any, Dict
 from .connection import get_conn
 
 
-def create_customer(first_name, last_name, phone, email):
+def create_customer(first_name, last_name, phone):
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("INSERT INTO customers (first_name, last_name, phone, email) VALUES (%s, %s, %s, %s) RETURNING *", (first_name, last_name, phone, email))
+        cur.execute("INSERT INTO customers (first_name, last_name, phone) VALUES (%s, %s, %s) RETURNING *", (first_name, last_name, phone))
         row = cur.fetchone()
         conn.commit()
         return row
@@ -14,8 +13,8 @@ def get_customer_by_phone(phone):
         cur.execute("SELECT * FROM customers WHERE phone = %s", (phone,))
         return cur.fetchone()
 
-def get_or_create_customer(first_name, last_name, phone, email):
+def get_or_create_customer(first_name, last_name, phone):
     existing = get_customer_by_phone(phone)
     if existing:
         return existing
-    return create_customer(first_name, last_name, phone, email)
+    return create_customer(first_name, last_name, phone)

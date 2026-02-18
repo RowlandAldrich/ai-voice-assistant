@@ -1,6 +1,7 @@
-import webrtcvad
-
 from dotenv import load_dotenv
+load_dotenv()
+
+import webrtcvad
 from config import VAD_MODE, RESTAURANT_NAME, ASSISTANT_NAME, MEMORY_MAX_MESSAGES, USE_TOOLS
 from identity import load_identity, build_prompt
 from audio_io import AudioInput
