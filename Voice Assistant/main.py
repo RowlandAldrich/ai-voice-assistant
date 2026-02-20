@@ -23,12 +23,8 @@ def main():
 
     memory = create_memory(max_messages=MEMORY_MAX_MESSAGES)
 
-    greeting = (
-        f"Welcome! I am {ASSISTANT_NAME}. "
-        f"You called the {RESTAURANT_NAME} restaurant. "
-        "I can help with table reservations and order taking. "
-        "How can I assist you?"
-    )
+    greeting = (f"Welcome! I am {ASSISTANT_NAME}. You called the {RESTAURANT_NAME} restaurant. I can help with table reservations. How can I assist you?")
+
     tts.speak(greeting)
     tts.join()
 
@@ -54,6 +50,8 @@ def main():
             prompt = build_prompt(identity_text, user_text, history_block, use_tools=USE_TOOLS)
 
             full_response = stream_and_collect(prompt, on_sentence=tts.speak, use_tools=USE_TOOLS)
+
+            print(full_response)
 
             add_assistant(memory, full_response)
 

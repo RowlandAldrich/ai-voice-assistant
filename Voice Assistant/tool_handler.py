@@ -10,12 +10,15 @@ Handles the tool-calling loop:
 
 import json
 import re
-from typing import Callable
+from typing import Callable, Optional, Tuple
 
 from tools import dispatch_tool
 
 TOOL_CALL_PATTERN = re.compile(r"TOOL_CALL:\s*(\{.*\})", re.DOTALL)
 MAX_TOOL_ROUNDS = 4   # prevent infinite loops
+
+_last_tool_call: Optional[Tuple[str, dict]] = None
+_last_tool_result: Optional[str] = None
 
 
 def extract_tool_call(text):
@@ -34,11 +37,31 @@ def extract_tool_call(text):
 
 
 def strip_tool_call(text):
-    """Remove the TOOL_CALL line from text so it doesn't get spoken aloud."""
-    return TOOL_CALL_PATTERN.sub("", text).strip()
+    """Remove TOOL_CALL lines, TOOL_RESULT lines, and any technical artifacts from text."""
+    # Remove TOOL_CALL JSON blocks
+    text = TOOL_CALL_PATTERN.sub("", text)
+    # Remove TOOL_RESULT and everything after it on the same line
+    text = re.sub(r"TOOL_RESULT:.*", "", text)
+    # Remove any stray JSON objects that look like tool payloads
+    text = re.sub(r"\{.*?\"tool\".*?\}", "", text, flags=re.DOTALL)
+
+    # Line-by-line cleanup
+    lines = text.split("\n")
+    clean_lines = []
+    for line in lines:
+        stripped = line.strip()
+        # Skip lines that look technical
+        if stripped.startswith(("{", "}", "\"tool\"", "\"args\"")):
+            continue
+        if "TOOL_CALL" in stripped or "TOOL_RESULT" in stripped:
+            continue
+        clean_lines.append(line)
+    return "\n".join(clean_lines).strip()
 
 
-def run_with_tools(prompt, llm_call_fn: Callable[[str], str], llm_stream_fn: Callable[[str, Callable], str], on_sentence: Callable[[str], None]):
+def run_with_tools(prompt, llm_call_fn: Callable[[str], str],
+                   llm_stream_fn: Callable[[str, Callable], str],
+                   on_sentence: Callable[[str], None]):
     """
     Main tool-calling loop.
 
@@ -48,25 +71,37 @@ def run_with_tools(prompt, llm_call_fn: Callable[[str], str], llm_stream_fn: Cal
 
     Returns the final full response text.
     """
+    global _last_tool_call, _last_tool_result
+    _last_tool_call = None
+    _last_tool_result = None
+
     current_prompt = prompt
 
     for round_num in range(MAX_TOOL_ROUNDS):
-        # First round(s): non-streaming so we can inspect the full output for tool calls
+        # Non-streaming so we can inspect the full output for tool calls
         # before sending anything to TTS
         raw_response = llm_call_fn(current_prompt)
 
         tool_name, args = extract_tool_call(raw_response)
 
         if tool_name is None:
-            # No tool call — this is a plain text response.
-            # If it's the very first round we prefer streaming for lower latency,
-            # but since we already have the full text here, just pipe it sentence by sentence.
-            _pipe_to_tts(raw_response, on_sentence)
-            return raw_response.strip()
+            # No tool call - plain text response, clean and send to TTS
+            clean = strip_tool_call(raw_response)
+            if clean:
+                _pipe_to_tts(clean, on_sentence)
+            return clean
 
-        # Execute the tool
-        print(f"\n[TOOL] {tool_name}({json.dumps(args)})")
-        result = dispatch_tool(tool_name, args)
+        if _last_tool_call == (tool_name, json.dumps(args, sort_keys=True)):
+            print(f"\n[TOOL CACHE HIT] {tool_name}({json.dumps(args)})")
+            result = _last_tool_result
+        else:
+            print(f"\n[TOOL] {tool_name}({json.dumps(args)})")
+            result = dispatch_tool(tool_name, args)
+
+            # Cache the result
+            _last_tool_call = (tool_name, json.dumps(args, sort_keys=True))
+            _last_tool_result = result
+
         print(f"[TOOL RESULT] {result}\n")
 
         # Build the next prompt with tool result injected
@@ -88,11 +123,15 @@ def run_with_tools(prompt, llm_call_fn: Callable[[str], str], llm_stream_fn: Cal
 def _pipe_to_tts(text, on_sentence: Callable[[str], None]):
     """
     Split a complete text response into sentence chunks and send to TTS.
-    Mirrors the logic in llm_streamer.py but works on already-complete text.
+    Filters out any remaining technical content before sending.
     """
-    import re
+    # Extra safety: strip anything technical that might have slipped through
+    text = re.sub(r"TOOL_CALL.*", "", text, flags=re.DOTALL)
+    text = re.sub(r"TOOL_RESULT.*", "", text, flags=re.DOTALL)
+    text = re.sub(r"\{.*?\"tool\".*?\}", "", text, flags=re.DOTALL)
+
     sentences = re.split(r'(?<=[.!?])\s+', text.strip())
     for sentence in sentences:
         sentence = sentence.strip()
-        if sentence:
+        if sentence and len(sentence) > 1:
             on_sentence(sentence)

@@ -12,70 +12,51 @@ from db.orders import create_order, add_order_item, update_order_status
 # ---------------------------------------------------------------------------
 
 TOOLS_SCHEMA = """
-You have access to the following tools to help customers. When you need to use a tool, output EXACTLY this format on its own line and nothing else:
+You have access to the following tools to help customers. When you need to use a tool, output EXACTLY this format on its own line and NOTHING ELSE:
 TOOL_CALL: {"tool": "<tool_name>", "args": {<args as JSON>}}
 
-Wait for the TOOL_RESULT before continuing your response.
+IMPORTANT RULES:
+- Wait for the TOOL_RESULT before continuing your response.
+- You MUST NOT invent or create new tools. ONLY use the 5 tools listed below.
+- Do NOT call a tool until you have ALL required information from the customer.
+- If you still need to ask the customer for information (name, phone, date, time, guests), just ask — do NOT call any tool yet.
+- Convert natural language dates/times yourself (e.g. "tomorrow" → "2026-02-19", "8 PM" → "20:00") before passing them to tools.
 
 Available tools:
 
-1. parse_date
-   - Description: Convert natural language date phrases to YYYY-MM-DD format. Use this FIRST when customer says "tomorrow", "friday", "next monday", etc.
+1. check_availability
+   - Check if a table is available for a given date, time and party size.
    - Args:
-       phrase (str): The date phrase from the customer (e.g., "tomorrow", "friday", "next monday")
-
-2. parse_time
-   - Description: Convert natural language time to HH:MM format. Use this FIRST when customer says "8pm", "8 o'clock", "noon", etc.
-   - Args:
-       phrase (str): The time phrase from the customer (e.g., "8pm", "8 o'clock", "noon")
-
-3. check_availability
-   - Description: Check if a table is available for a given date, time and party size.
-   - Args:
-       date (str): Date in YYYY-MM-DD format (use parse_date first if needed)
-       time (str): Time in HH:MM format 24h (use parse_time first if needed)
+       date (str): Date in YYYY-MM-DD format
+       time (str): Time in HH:MM format (24h)
        guests (int): Number of guests
 
-4. make_reservation
-   - Description: Create and confirm a table reservation for a customer.
+2. make_reservation
+   - Create and confirm a table reservation. Use ONLY when you have ALL details.
    - Args:
-       first_name (str): Customer first name
-       last_name (str): Customer last name
+       name (str): Customer full name (e.g. "James Potter")
        phone (str): Customer phone number
-       date (str): Date in YYYY-MM-DD format (use parse_date first if needed)
-       time (str): Time in HH:MM format 24h (use parse_time first if needed)
+       date (str): Date in YYYY-MM-DD format
+       time (str): Time in HH:MM format (24h)
        guests (int): Number of guests
 
-5. get_reservation_by_phone
-   - Description: Look up an existing reservation by customer phone number.
+3. get_reservation_by_phone
+   - Look up an existing reservation by customer phone number.
    - Args:
        phone (str): Customer phone number
 
-6. update_reservation
-   - Description: Modify an existing reservation's date, time, or guest count. Use the customer's phone number.
+4. update_reservation
+   - Modify an existing reservation's date, time, or guest count.
    - Args:
        phone (str): Customer phone number
-       date (str): New date in YYYY-MM-DD format (optional, omit to keep current date)
-       time (str): New time in HH:MM format 24h (optional, omit to keep current time)
-       guests (int): New number of guests (optional, omit to keep current guest count)
+       date (str): New date in YYYY-MM-DD format (optional, omit to keep current)
+       time (str): New time in HH:MM format (optional, omit to keep current)
+       guests (int): New number of guests (optional, omit to keep current)
 
-7. cancel_reservation
-   - Description: Cancel an existing reservation. Use the customer's phone number.
+5. cancel_reservation
+   - Cancel an existing reservation.
    - Args:
        phone (str): Customer phone number
-
-8. place_order
-   - Description: Place a food/drink order for a customer.
-   - Args:
-       first_name (str): Customer first name
-       last_name (str): Customer last name
-       phone (str): Customer phone number
-       order_type (str): "dine_in" or "takeaway"
-       items (list): List of objects with keys: item_name (str), quantity (int), special_instructions (str)
-
-9. get_menu
-   - Description: Retrieve the current restaurant menu.
-   - Args: (none required — pass empty object {})
 """
 
 # ---------------------------------------------------------------------------
@@ -88,11 +69,7 @@ def dispatch_tool(tool_name, args):
     that gets injected back into the LLM prompt as TOOL_RESULT.
     """
     try:
-        if tool_name == "parse_date":
-            return _parse_natural_date(**args)
-        elif tool_name == "parse_time":
-            return _parse_natural_time(**args)
-        elif tool_name == "check_availability":
+        if tool_name == "check_availability":
             return _check_availability(**args)
         elif tool_name == "make_reservation":
             return _make_reservation(**args)
@@ -102,8 +79,6 @@ def dispatch_tool(tool_name, args):
             return _update_reservation(**args)
         elif tool_name == "cancel_reservation":
             return _cancel_reservation(**args)
-        elif tool_name == "place_order":
-            return _place_order(**args)
         else:
             return f"ERROR: Unknown tool '{tool_name}'"
     except TypeError as e:
@@ -120,133 +95,14 @@ def dispatch_tool(tool_name, args):
 # DATETIME PARSING TOOLS
 # ---------------------------------------------------------------------------
 
-def _parse_natural_date(phrase):
-    """
-    Convert natural language date phrases to YYYY-MM-DD format.
-    Examples: "tomorrow", "friday", "next monday"
-    """
-
-    phrase = phrase.strip()
-
-    try:
-        datetime.strptime(phrase, "%Y-%m-%d")
-        return phrase
-    except ValueError:
-        pass
-
-    phrase = phrase.lower().strip()
-    today = datetime.now()
-    
-    # Handle "today"
-    if phrase == "today":
-        return today.strftime("%Y-%m-%d")
-    
-    # Handle "tomorrow"
-    if phrase == "tomorrow":
-        return (today + timedelta(days=1)).strftime("%Y-%m-%d")
-    
-    # Handle "day after tomorrow"
-    if "day after tomorrow" in phrase:
-        return (today + timedelta(days=2)).strftime("%Y-%m-%d")
-    
-    # Handle day names: "monday", "tuesday", etc.
-    weekdays = {
-        "monday": 0, "mon": 0,
-        "tuesday": 1, "tue": 1, "tues": 1,
-        "wednesday": 2, "wed": 2,
-        "thursday": 3, "thu": 3, "thur": 3, "thurs": 3,
-        "friday": 4, "fri": 4,
-        "saturday": 5, "sat": 5,
-        "sunday": 6, "sun": 6
-    }
-    
-    for day_name, target_weekday in weekdays.items():
-        if day_name in phrase:
-            current_weekday = today.weekday()
-            days_ahead = target_weekday - current_weekday
-            
-            # If the day already passed this week, go to next week
-            if days_ahead <= 0:
-                days_ahead += 7
-            
-            # Handle "next [day]" explicitly
-            if "next" in phrase:
-                days_ahead += 7
-            
-            target_date = today + timedelta(days=days_ahead)
-            return target_date.strftime("%Y-%m-%d")
-    
-    # If we can't parse it, return an error message
-    return f"ERROR: Could not parse date from '{phrase}'. Please ask the customer for a specific date."
-
-
-def _parse_natural_time(phrase):
-    """
-    Convert natural language time to HH:MM format.
-    Examples: "8pm", "8 o'clock", "8:30pm", "20:00", "noon", "midnight"
-    """
-
-    phrase = phrase.strip()
-    try:
-        datetime.strptime(phrase, "%H:%M")
-        return phrase
-    except ValueError:
-        pass
-
-    phrase = phrase.lower().strip()
-    
-    # Handle special cases
-    if "noon" in phrase or phrase == "12":
-        return "12:00"
-    if "midnight" in phrase:
-        return "00:00"
-    
-    # Pattern 1: HH:MM format (24-hour or with am/pm)
-    match = re.search(r'(\d{1,2}):(\d{2})\s*(am|pm)?', phrase)
-    if match:
-        hour = int(match.group(1))
-        minute = int(match.group(2))
-        period = match.group(3)
-        
-        if period == "pm" and hour < 12:
-            hour += 12
-        elif period == "am" and hour == 12:
-            hour = 0
-        
-        return f"{hour:02d}:{minute:02d}"
-    
-    # Pattern 2: Just hour with am/pm (e.g., "8pm", "8 pm", "8 o'clock pm")
-    match = re.search(r'(\d{1,2})\s*(?:o\'?clock)?\s*(am|pm)', phrase)
-    if match:
-        hour = int(match.group(1))
-        period = match.group(2)
-        
-        if period == "pm" and hour < 12:
-            hour += 12
-        elif period == "am" and hour == 12:
-            hour = 0
-        
-        return f"{hour:02d}:00"
-    
-    # Pattern 3: Just a number without am/pm - assume evening (17:00-23:00) if < 12
-    match = re.search(r'(\d{1,2})', phrase)
-    if match:
-        hour = int(match.group(1))
-        
-        # Heuristic: 5-11 without am/pm likely means PM for dinner reservations
-        if 5 <= hour <= 11:
-            hour += 12
-        
-        if 0 <= hour <= 23:
-            return f"{hour:02d}:00"
-    
-    return f"ERROR: Could not parse time from '{phrase}'. Please ask the customer to specify AM or PM."
-
-# ---------------------------------------------------------------------------
-# DATETIME PARSING TOOLS
-# ---------------------------------------------------------------------------
-
 def _check_availability(date, time, guests):
+    if not date or not date.strip():
+        return "INCOMPLETE: Date is missing. Ask the customer what date they want."
+    if not time or not time.strip():
+        return "INCOMPLETE: Time is missing. Ask the customer what time they want."
+    if not guests:
+        return "INCOMPLETE: Number of guests is missing. Ask the customer how many guests."
+
     try:
         start_at = datetime.fromisoformat(f"{date}T{time}:00")
     except ValueError:
@@ -264,11 +120,37 @@ def _check_availability(date, time, guests):
         return f"UNAVAILABLE: No tables available on {date} at {time} for {guests} guests."
 
 
-def _make_reservation(first_name, last_name, phone, date, time, guests):
+def _make_reservation(name=None, first_name=None, last_name=None, phone=None, date=None, time=None, guests=None):
+    # Handle name splitting: accept either "name" or "first_name"/"last_name"
+    if name and not first_name:
+        parts = name.strip().split(None, 1)
+        first_name = parts[0] if len(parts) >= 1 else ""
+        last_name = parts[1] if len(parts) >= 2 else ""
+    
+    # Validate all required fields are present
+    if not first_name or not first_name.strip():
+        return "INCOMPLETE: Customer name is missing. Ask the customer for their full name."
+    if not last_name:
+        last_name = ""  # Allow empty last name rather than blocking
+    if not phone or not phone.strip():
+        return "INCOMPLETE: Phone number is missing. Ask the customer for their phone number."
+    if not date or not date.strip():
+        return "INCOMPLETE: Date is missing. Ask the customer what date they want."
+    if not time or not time.strip():
+        return "INCOMPLETE: Time is missing. Ask the customer what time they want."
+    if not guests:
+        return "INCOMPLETE: Number of guests is missing. Ask the customer how many guests."
+
     try:
         start_at = datetime.fromisoformat(f"{date}T{time}:00")
     except ValueError:
         return "ERROR: Invalid date or time format. Use YYYY-MM-DD and HH:MM."
+
+    today = datetime.now()
+    if start_at.year < today.year:
+        return f"ERROR: Year {start_at.year} is in the past. Please use the correct year ({today.year} or later)."
+    if start_at < today:
+        return f"ERROR: Cannot make reservations in the past. Please choose a future date."
 
     customer = get_or_create_customer(first_name, last_name, phone)
 
@@ -413,25 +295,3 @@ def _cancel_reservation(phone):
         )
     except ValueError as e:
         return f"ERROR: {str(e)}"
-    
-
-def _place_order(first_name, last_name, phone, order_type, items):
-    customer = get_or_create_customer(first_name, last_name, phone)
-    order = create_order(customer_id=customer["id"], order_type=order_type, status="draft")
-
-    item_lines = []
-    for item in items:
-        add_order_item(
-            order_id=order["id"],
-            item_name=item.get("item_name", ""),
-            quantity=int(item.get("quantity", 1)),
-            special_instructions=item.get("special_instructions", "")
-        )
-        item_lines.append(f"{item.get('quantity', 1)}x {item.get('item_name', '')}")
-
-    update_order_status(order["id"], "confirmed")
-
-    return (
-        f"ORDER PLACED: Order #{order['id']} for {first_name} {last_name} ({order_type}). "
-        f"Items: {', '.join(item_lines)}."
-    )
