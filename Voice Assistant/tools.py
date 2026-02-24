@@ -11,53 +11,7 @@ from db.orders import create_order, add_order_item, update_order_status
 # TOOL SCHEMA  (injected into the system prompt so the LLM knows what exists)
 # ---------------------------------------------------------------------------
 
-TOOLS_SCHEMA = """
-You have access to the following tools to help customers. When you need to use a tool, output EXACTLY this format on its own line and NOTHING ELSE:
-TOOL_CALL: {"tool": "<tool_name>", "args": {<args as JSON>}}
-
-IMPORTANT RULES:
-- Wait for the TOOL_RESULT before continuing your response.
-- You MUST NOT invent or create new tools. ONLY use the 5 tools listed below.
-- Do NOT call a tool until you have ALL required information from the customer.
-- If you still need to ask the customer for information (name, phone, date, time, guests), just ask — do NOT call any tool yet.
-- Convert natural language dates/times yourself (e.g. "tomorrow" → "2026-02-19", "8 PM" → "20:00") before passing them to tools.
-
-Available tools:
-
-1. check_availability
-   - Check if a table is available for a given date, time and party size.
-   - Args:
-       date (str): Date in YYYY-MM-DD format
-       time (str): Time in HH:MM format (24h)
-       guests (int): Number of guests
-
-2. make_reservation
-   - Create and confirm a table reservation. Use ONLY when you have ALL details.
-   - Args:
-       name (str): Customer full name (e.g. "James Potter")
-       phone (str): Customer phone number
-       date (str): Date in YYYY-MM-DD format
-       time (str): Time in HH:MM format (24h)
-       guests (int): Number of guests
-
-3. get_reservation_by_phone
-   - Look up an existing reservation by customer phone number.
-   - Args:
-       phone (str): Customer phone number
-
-4. update_reservation
-   - Modify an existing reservation's date, time, or guest count.
-   - Args:
-       phone (str): Customer phone number
-       date (str): New date in YYYY-MM-DD format (optional, omit to keep current)
-       time (str): New time in HH:MM format (optional, omit to keep current)
-       guests (int): New number of guests (optional, omit to keep current)
-
-5. cancel_reservation
-   - Cancel an existing reservation.
-   - Args:
-       phone (str): Customer phone number
-"""
+TOOLS_SCHEMA = ""
 
 # ---------------------------------------------------------------------------
 # TOOL DISPATCHER
@@ -95,14 +49,8 @@ def dispatch_tool(tool_name, args):
 # DATETIME PARSING TOOLS
 # ---------------------------------------------------------------------------
 
-def _check_availability(date, time, guests):
-    if not date or not date.strip():
-        return "INCOMPLETE: Date is missing. Ask the customer what date they want."
-    if not time or not time.strip():
-        return "INCOMPLETE: Time is missing. Ask the customer what time they want."
-    if not guests:
-        return "INCOMPLETE: Number of guests is missing. Ask the customer how many guests."
 
+def _check_availability(date, time, guests):
     try:
         start_at = datetime.fromisoformat(f"{date}T{time}:00")
     except ValueError:
@@ -120,27 +68,7 @@ def _check_availability(date, time, guests):
         return f"UNAVAILABLE: No tables available on {date} at {time} for {guests} guests."
 
 
-def _make_reservation(name=None, first_name=None, last_name=None, phone=None, date=None, time=None, guests=None):
-    # Handle name splitting: accept either "name" or "first_name"/"last_name"
-    if name and not first_name:
-        parts = name.strip().split(None, 1)
-        first_name = parts[0] if len(parts) >= 1 else ""
-        last_name = parts[1] if len(parts) >= 2 else ""
-    
-    # Validate all required fields are present
-    if not first_name or not first_name.strip():
-        return "INCOMPLETE: Customer name is missing. Ask the customer for their full name."
-    if not last_name:
-        last_name = ""  # Allow empty last name rather than blocking
-    if not phone or not phone.strip():
-        return "INCOMPLETE: Phone number is missing. Ask the customer for their phone number."
-    if not date or not date.strip():
-        return "INCOMPLETE: Date is missing. Ask the customer what date they want."
-    if not time or not time.strip():
-        return "INCOMPLETE: Time is missing. Ask the customer what time they want."
-    if not guests:
-        return "INCOMPLETE: Number of guests is missing. Ask the customer how many guests."
-
+def _make_reservation(first_name=None, last_name=None, phone=None, date=None, time=None, guests=None):
     try:
         start_at = datetime.fromisoformat(f"{date}T{time}:00")
     except ValueError:

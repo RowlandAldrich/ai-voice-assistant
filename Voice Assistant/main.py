@@ -2,26 +2,27 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import webrtcvad
-from config import VAD_MODE, RESTAURANT_NAME, ASSISTANT_NAME, MEMORY_MAX_MESSAGES, USE_TOOLS
-from identity import load_identity, build_prompt
+from config import VAD_MODE, RESTAURANT_NAME, ASSISTANT_NAME
 from audio_io import AudioInput
 from vad import vad_collector
 from asr_final import ASR
 from tts_final import TTS
 from llm_streamer import stream_and_collect
 from memory import create_memory, add_user, add_assistant, memory_to_prompt
+from identity import load_identity, build_prompt
+
+from conversation_state import ConversationContext, State
+from state_engine import process_turn
 
 def main():
     print("Loading Whisper...")
     asr = ASR()
     print("Whisper ready")
 
-    identity_text = load_identity()
-
     audio_in = AudioInput()
     tts = TTS(audio_input=audio_in)
 
-    memory = create_memory(max_messages=MEMORY_MAX_MESSAGES)
+    ctx = ConversationContext()
 
     greeting = (f"Welcome! I am {ASSISTANT_NAME}. You called the {RESTAURANT_NAME} restaurant. I can help with table reservations. How can I assist you?")
 
@@ -41,20 +42,18 @@ def main():
                 continue
 
             print(f"\nYou: {user_text}")
+            print(f"[State: {ctx.state.value}]")
             print("AI:")
 
-            history_block = memory_to_prompt(memory)
-
-            add_user(memory, user_text)
-
-            prompt = build_prompt(identity_text, user_text, history_block, use_tools=USE_TOOLS)
-
-            full_response = stream_and_collect(prompt, on_sentence=tts.speak, use_tools=USE_TOOLS)
+            full_response = process_turn(ctx, user_text, on_sentence=tts.speak)
 
             print(full_response)
 
-            add_assistant(memory, full_response)
+            tts.join()
 
+            if ctx.state == State.DONE:
+                print("\n--- Converstaion ended, resetting ---\n")
+                ctx = ConversationContext()
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
