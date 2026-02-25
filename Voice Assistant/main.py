@@ -1,3 +1,17 @@
+"""
+Application Entry Point
+
+Wires together all components of the voice assistant:
+
+  1. Loads Whisper ASR model (speech-to-text)
+  2. Initializes audio input (microphone capture)
+  3. Initializes TTS (text-to-speech via Piper)
+  4. Creates the conversation state machine
+  5. Speaks the initial greeting
+  6. Enters the main loop:
+     - VAD detects speech → Whisper transcribes → state machine processes → TTS speaks
+"""
+
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -7,9 +21,6 @@ from audio_io import AudioInput
 from vad import vad_collector
 from asr_final import ASR
 from tts_final import TTS
-from llm_streamer import stream_and_collect
-from memory import create_memory, add_user, add_assistant, memory_to_prompt
-from identity import load_identity, build_prompt
 
 from conversation_state import ConversationContext, State
 from state_engine import process_turn
@@ -19,10 +30,10 @@ def main():
     asr = ASR()
     print("Whisper ready")
 
-    audio_in = AudioInput()
+    audio_in = AudioInput() #microphone capture
     tts = TTS(audio_input=audio_in)
 
-    ctx = ConversationContext()
+    ctx = ConversationContext() #starts in GREETING stage
 
     greeting = (f"Welcome! I am {ASSISTANT_NAME}. You called the {RESTAURANT_NAME} restaurant. I can help with table reservations. How can I assist you?")
 

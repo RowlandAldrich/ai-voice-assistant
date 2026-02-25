@@ -1,3 +1,14 @@
+"""
+Automatic Speech Recognition
+
+Converts raw audio bytes (speech) into text using OpenAI's Whisper model
+via the faster-whisper library (CTranslate2 backend for GPU acceleration).
+
+Flow: speech_bytes (from VAD) -> ASR.transcribe_bytes() -> text string
+
+The transcribed text is then passed to the state machine for processing.
+"""
+
 import os
 import tempfile
 import numpy as np
@@ -8,6 +19,7 @@ from config import ASR_MODEL_SIZE, ASR_LANGUAGE, ASR_SAMPLE_RATE
 
 class ASR:
     def __init__(self):
+        # Load the Whisper model onto GPU with float16 precision for speed
         self.model = WhisperModel(ASR_MODEL_SIZE, device="cuda", compute_type="float16")
 
     def transcribe_bytes(self, speech_bytes: bytes) -> str:

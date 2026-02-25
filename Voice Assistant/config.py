@@ -1,6 +1,9 @@
+#Central configuration file for the entire voice assistant system.
+
+
 import os
 
-# --- ASR ---
+# --- ASR (Automatic Speech Recognition) - Whisper Settings ---
 ASR_SAMPLE_RATE = 16000
 FRAME_DURATION_MS = 30
 FRAME_SIZE = int(ASR_SAMPLE_RATE * FRAME_DURATION_MS / 1000)
@@ -12,9 +15,9 @@ RATIO = 0.75
 ASR_MODEL_SIZE = "large-v2"
 ASR_LANGUAGE = "en"
 
-# --- PIPER ---
+# --- PIPER TTS (Text To Speech) ---
 PIPER_EXE = r"C:\Program Files\Piper\piper\piper.exe"
-PIPER_MODEL = r"C:\Program Files\Piper\piper\models\en_US-kusal-medium.onnx"
+PIPER_MODEL = r"C:\Program Files\Piper\piper\models\en_US-kusal-medium.onnx" #voice model
 PIPER_SAMPLE_RATE = 22050
 
 # --- LLM ---

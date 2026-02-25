@@ -1,15 +1,29 @@
 """
-state_engine.py
+state_engine.py — The Core Conversation Engine
 
-The core engine that:
-1. Takes user input
-2. Uses the state machine to decide what to do
-3. Extracts data from user input via LLM
-4. Calls tools when the state machine says so
-5. Uses LLM to phrase responses naturally
-6. Advances the state
+This is the heart of the hybrid architecture. It processes each user turn by:
 
-The LLM NEVER decides logic — it only phrases text and extracts data.
+  1. PARSE: Extract structured data from the user's natural language input
+     using rule-based parsers (regex + heuristics, NO LLM involvement)
+
+  2. TRANSITION: Advance the state machine based on what was parsed
+     (deterministic logic, NO LLM involvement)
+
+  3. ACT: Execute the current state's action:
+     - "ask" → Use LLM to phrase a question naturally, send to TTS
+     - "tool_call" → Call the database tool, use LLM to phrase the result
+     - "respond" → Use LLM to phrase a statement (greeting, goodbye)
+
+KEY DESIGN PRINCIPLE:
+  The LLM is a "speech writer" — it makes things sound nice.
+  The state machine is the "manager" — it decides what to do.
+  The parsers are "ears" — they extract structured data from speech.
+
+  This separation prevents:
+  - LLM hallucinating tool calls or data
+  - LLM skipping steps or asking wrong questions
+  - LLM forgetting what was already collected
+  - LLM leaking technical details to the customer
 """
 
 import re
@@ -19,32 +33,69 @@ from datetime import datetime, timedelta
 from conversation_state import State, ConversationContext, get_state_instruction
 from tools import dispatch_tool
 from llm import call_once
+from config import IDENTITY_PATH
 
 
-# ---------------------------------------------------------------------------
-# DATE / TIME PARSING (rule-based, no LLM needed for common patterns)
-# ---------------------------------------------------------------------------
+# =============================================================================
+# IDENTITY — Load the assistant's personality from file (once at startup)
+#
+# This defines WHO the LLM pretends to be. Loaded from assistant_identity.txt
+# =============================================================================
+
+def _load_identity() -> str:
+    """Load the assistant identity text from file. Returns empty string if not found."""
+    try:
+        with open(IDENTITY_PATH, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+_IDENTITY_TEXT = _load_identity()
+
+# =============================================================================
+# RULE-BASED PARSERS
+#
+# These extract structured data from natural language WITHOUT using the LLM.
+# They use regex patterns and heuristics. This is intentional:
+#   - Deterministic: same input always gives same output
+#   - Fast: no LLM call needed
+#   - Reliable: no hallucination possible
+#   - Debuggable: easy to see why a parse failed
+#
+# Each parser returns the extracted value or None if it couldn't parse.
+# =============================================================================
+
 
 def _parse_date_from_text(text: str) -> Optional[str]:
-    """Try to extract a YYYY-MM-DD date from user text. Returns None if not found."""
+    """
+    Extract a date from natural language and return as YYYY-MM-DD string.
+
+    Handles:
+      - Direct format: "2026-06-15"
+      - Relative: "today", "tomorrow"
+      - Day names: "Friday", "next Monday"
+      - Month + day: "June 6", "6th of June", "June 6th"
+
+    Returns None if no date pattern is found.
+    """
     text_lower = text.lower().strip()
 
-    # Direct YYYY-MM-DD
+    # === Direct YYYY-MM-DD format ===
     match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
     if match:
         return match.group(1)
 
     today = datetime.now()
 
-    # "today"
+    # === Relative dates ===
     if "today" in text_lower:
         return today.strftime("%Y-%m-%d")
 
-    # "tomorrow"
     if "tomorrow" in text_lower:
         return (today + timedelta(days=1)).strftime("%Y-%m-%d")
 
-    # Day names
+    # === Day names: "Monday", "Friday", etc. ===
+    # Always resolves to the NEXT occurrence of that day
     day_names = {
         "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
         "friday": 4, "saturday": 5, "sunday": 6
@@ -52,18 +103,18 @@ def _parse_date_from_text(text: str) -> Optional[str]:
     for day_name, day_num in day_names.items():
         if day_name in text_lower:
             days_ahead = day_num - today.weekday()
-            if days_ahead <= 0:
-                days_ahead += 7
+            if days_ahead <= 0:       # If that day already passed this week
+                days_ahead += 7       # Jump to next week
             return (today + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
 
-    # Month Day format: "June 6", "June 6th", "6th of June"
+    # === Month + Day format ===
     months = {
         "january": 1, "february": 2, "march": 3, "april": 4,
         "may": 5, "june": 6, "july": 7, "august": 8,
         "september": 9, "october": 10, "november": 11, "december": 12
     }
     for month_name, month_num in months.items():
-        # "June 6" or "June 6th"
+        # Pattern: "June 6" or "June 6th"
         pattern = rf"{month_name}\s+(\d{{1,2}})"
         m = re.search(pattern, text_lower)
         if m:
@@ -71,13 +122,13 @@ def _parse_date_from_text(text: str) -> Optional[str]:
             year = today.year
             try:
                 d = datetime(year, month_num, day)
-                if d < today:
-                    d = datetime(year + 1, month_num, day)
+                if d < today:                    # If date is in the past
+                    d = datetime(year + 1, month_num, day)  # Assume next year
                 return d.strftime("%Y-%m-%d")
             except ValueError:
-                pass
+                pass  # Invalid date (e.g., Feb 30)
 
-        # "6th of June" or "6 June"
+        # Pattern: "6th of June" or "6 June"
         pattern = rf"(\d{{1,2}})\s*(?:st|nd|rd|th)?\s*(?:of\s+)?{month_name}"
         m = re.search(pattern, text_lower)
         if m:
@@ -95,47 +146,55 @@ def _parse_date_from_text(text: str) -> Optional[str]:
 
 
 def _parse_time_from_text(text: str) -> Optional[str]:
-    """Try to extract HH:MM (24h) time from user text. Returns None if not found."""
+    """
+    Extract a time from natural language and return as HH:MM (24h) string.
+
+    Handles:
+      - Direct: "7:30", "7:30 PM"
+      - Hour + period: "3 pm", "3pm", "3 p.m."
+      - Words: "noon", "midnight"
+      - Contextual: "at 7" (assumes PM for restaurant context)
+
+    Returns None if no time pattern is found.
+    """
     text_lower = text.lower().strip()
 
-    # Direct HH:MM
+    # === HH:MM format (with optional AM/PM after) ===
     match = re.search(r"\b(\d{1,2}):(\d{2})\b", text)
     if match:
         h, m = int(match.group(1)), int(match.group(2))
-        # Check for PM after the time
+        # Check for AM/PM after the time
         after = text_lower[match.end():]
         if "pm" in after or "p.m" in after:
             if h < 12:
-                h += 12
+                h += 12    # 3:30 PM → 15:30
         elif "am" in after or "a.m" in after:
             if h == 12:
-                h = 0
+                h = 0      # 12:00 AM → 00:00
         return f"{h:02d}:{m:02d}"
 
-    # "3 pm", "3pm", "3 p.m.", "3 o'clock"
+    # === Hour + AM/PM: "3 pm", "3pm", "3 p.m." ===
     match = re.search(r"\b(\d{1,2})\s*(?:o'?clock)?\s*(am|pm|a\.m\.?|p\.m\.?)", text_lower)
     if match:
         h = int(match.group(1))
         period = match.group(2)
         if "p" in period and h < 12:
-            h += 12
+            h += 12      # 3 PM → 15:00
         elif "a" in period and h == 12:
-            h = 0
+            h = 0        # 12 AM → 00:00
         return f"{h:02d}:00"
 
-    # "noon"
+    # === Special words ===
     if "noon" in text_lower:
         return "12:00"
-
-    # "midnight"
     if "midnight" in text_lower:
         return "00:00"
 
-    # Bare number like "at 8" or "at 7" - assume PM for dinner hours
+    # === "at 7", "at 8" — bare number after "at", assume PM for restaurant ===
     match = re.search(r"\bat\s+(\d{1,2})\b", text_lower)
     if match:
         h = int(match.group(1))
-        if 1 <= h <= 11:  # assume PM for restaurant
+        if 1 <= h <= 11:     # Dinner hours — assume PM
             h += 12
         return f"{h:02d}:00"
 
@@ -143,76 +202,113 @@ def _parse_time_from_text(text: str) -> Optional[str]:
 
 
 def _parse_guests_from_text(text: str) -> Optional[int]:
-    """Try to extract guest count from user text."""
+    """
+    Extract the number of guests from natural language.
+
+    Handles:
+      - "4 people", "4 guests", "4 persons"
+      - "table for 4", "party of 4"
+      - "guest number is 3" (but NOT "phone number is 3")
+      - Word numbers: "two", "three", "four" (with word boundaries)
+      - Bare short input: "4", "just 2"
+
+    Returns None if no guest count is found.
+    """
     text_lower = text.lower().strip()
 
-    # Remove filler words
+    # Remove leading filler words that don't carry meaning
     text_lower = re.sub(
         r"^(?:yes|yeah|yep|yup|sure|ok|okay|so|well|right|no|not|nope)[,.\s!]*",
         "", text_lower
     ).strip()
 
-    # "4 people", "4 guests", "4 persons"
+    # === Pattern: "4 people", "4 guests", "4 persons" ===
     match = re.search(r"\b(\d{1,2})\s*(?:people|guests|persons|diners)", text_lower)
     if match:
         return int(match.group(1))
 
-    # "for 4", "of 4", "table for 4"
+    # === Pattern: "for 4", "of 4" (as in "table for 4", "party of 4") ===
     match = re.search(r"(?:for|of)\s+(\d{1,2})\b", text_lower)
     if match:
         return int(match.group(1))
 
-    # "guest number is 3", "number of guests is 3", "guests: 3", "will be 3", "should be 3"
-    # But NOT "phone number is X" - exclude phone context
+    # === Pattern: "guest number is 3", "will be 3", etc. ===
+    # IMPORTANT: Exclude "phone number is X" to prevent phone digits
+    # from being parsed as guest count
     if not re.search(r"\bphone\b", text_lower):
-        match = re.search(r"(?:guest|guests|number|party|will be|should be|it's|is)\s+(?:is\s+|of\s+|:?\s*)(\d{1,2})\b", text_lower)
+        match = re.search(
+            r"(?:guest|guests|number|party|will be|should be|it's|is)\s+(?:is\s+|of\s+|:?\s*)(\d{1,2})\b",
+            text_lower
+        )
         if match:
             return int(match.group(1))
 
-    # Word numbers with word boundary: "two people", "three guests", "for two"
+    # === Word numbers: "two", "three", etc. ===
+    # Uses \b word boundary to prevent "phone" matching "one"
     word_nums = {
         "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
         "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
         "eleven": 11, "twelve": 12
     }
     for word, num in word_nums.items():
-        # Use word boundary to prevent "phone" matching "one"
         if re.search(rf"\b{word}\b", text_lower):
             return num
 
-    # ONLY match bare numbers if the sentence is very short (user just says "4" or "just 2")
+    # === Bare number (only for very short inputs like "4" or "just 2") ===
+    # Do NOT match in longer sentences (could be phone, date, etc.)
     words = text_lower.split()
     if len(words) <= 3:
         match = re.search(r"\b(\d{1,2})\b", text_lower)
         if match:
             val = int(match.group(1))
-            if 1 <= val <= 20:  # reasonable guest count
+            if 1 <= val <= 20:  # Reasonable guest count range
                 return val
 
     return None
 
 
 def _parse_phone_from_text(text: str) -> Optional[str]:
-    """Extract phone number from text."""
+    """
+    Extract a phone number from natural language.
+
+    Strips filler words, then looks for the longest sequence of digits
+    (with optional separators like dashes, spaces, parentheses).
+    Requires at least 3 digits to be considered a valid phone number.
+
+    Returns the phone number string or None.
+    """
     # Remove leading filler words
     cleaned = re.sub(
         r"^(?:yes|yeah|yep|yup|sure|ok|okay|so|well|right)[,.\s!]*",
         "", text, flags=re.IGNORECASE
     ).strip()
-    # Remove common filler phrases
+
+    # Remove common phone-introduction phrases
     cleaned = re.sub(r"(?i)\b(my|phone|number|is|it's|its|it|the)\b", "", cleaned).strip()
-    # Find digits (with optional separators)
+
+    # Find all digit sequences (may include separators)
     digits = re.findall(r"[\d\-\s\+\(\)]+", cleaned)
     if digits:
-        # Take the longest match
+        # Take the longest sequence (most likely the full phone number)
         longest = max(digits, key=len).strip()
-        if len(re.sub(r"\D", "", longest)) >= 3:  # at least 3 digits
+        # Require at least 3 actual digits
+        if len(re.sub(r"\D", "", longest)) >= 3:
             return longest
+
     return None
 
 
 def _parse_name_from_text(text: str) -> Optional[str]:
-    """Extract name from text. Uses simple heuristics."""
+    """
+    Extract a person's name from natural language.
+
+    Three-step process:
+      1. Strip filler words ("yes", "well", "ok", etc.)
+      2. Strip name-introduction prefixes ("my name is", "I'm", etc.)
+      3. Check if remaining text looks like a name (1-4 words, no reservation keywords)
+
+    Returns the name string or None.
+    """
     text = text.strip()
 
     # Step 1: Remove leading filler words (yes, yeah, sure, so, well, ok, etc.)
@@ -222,7 +318,7 @@ def _parse_name_from_text(text: str) -> Optional[str]:
         "", text, flags=re.IGNORECASE
     ).strip()
 
-    # Step 2: Remove common name-introduction prefixes (order matters — longest first)
+    # Step 2: Remove common name-introduction prefixes (longest first to avoid partial matches)
     for prefix in [
         "my full name is", "my name is", "the name is",
         "that's correct it's", "it is indeed", "it's indeed",
@@ -238,13 +334,24 @@ def _parse_name_from_text(text: str) -> Optional[str]:
     # Step 3: Remove trailing punctuation
     text = text.rstrip(".,!?")
 
-    # Step 4: If what remains looks like a name (1-4 words), return it
+    # Step 4: Validate — a name should be 1-4 words and NOT contain reservation keywords
     words = text.split()
     if 1 <= len(words) <= 4:
-        # Basic check: at least one word should start with uppercase or be short enough
+        # Reject if it looks like a reservation request, not a name
+        reject_words = {"table", "book", "reserve", "reservation", "cancel", "modify",
+                        "please", "thanks", "thank", "for", "at", "on", "tomorrow",
+                        "tonight", "today", "people", "guests", "persons"}
+        if any(w.lower() in reject_words for w in words):
+            return None
         return text.strip()
 
     return None
+
+
+# =============================================================================
+# SIMPLE CLASSIFIERS
+# These determine yes/no responses and user intent without LLM.
+# =============================================================================
 
 
 def _is_affirmative(text: str) -> bool:
@@ -257,7 +364,7 @@ def _is_affirmative(text: str) -> bool:
 
 
 def _is_negative(text: str) -> bool:
-    """Check if user response is negative."""
+    """Check if user response is negative (no, nope, goodbye, etc.)."""
     neg = {"no", "nope", "nah", "wrong", "incorrect", "not right", "cancel",
            "no thanks", "no thank you", "that's all", "nothing", "i'm good",
            "nothing else", "that's it", "goodbye", "bye"}
@@ -265,12 +372,14 @@ def _is_negative(text: str) -> bool:
     return text_lower in neg or text_lower.startswith("no")
 
 
-# ---------------------------------------------------------------------------
-# INTENT DETECTION (rule-based first, LLM fallback)
-# ---------------------------------------------------------------------------
-
 def _detect_intent(text: str) -> str:
-    """Detect user intent from text. Returns: book, modify, cancel, lookup, unknown."""
+    """
+    Detect user intent from keywords. Returns: book, modify, cancel, lookup, unknown.
+
+    Uses keyword matching (not LLM) for reliability and speed.
+    Cancel is checked first because "cancel my reservation" contains "reservation"
+    which would also match booking keywords.
+    """
     text_lower = text.lower()
 
     book_keywords = ["book", "reserve", "reservation", "table for", "make a reservation",
@@ -282,6 +391,7 @@ def _detect_intent(text: str) -> str:
     lookup_keywords = ["check", "look up", "find", "what time", "when is",
                        "do i have", "my reservation", "check my reservation"]
 
+    # Check cancel FIRST (contains "reservation" which would match book)
     for kw in cancel_keywords:
         if kw in text_lower:
             return "cancel"
@@ -298,81 +408,107 @@ def _detect_intent(text: str) -> str:
     return "unknown"
 
 
-# ---------------------------------------------------------------------------
-# LLM PHRASING (the ONLY thing the LLM does)
-# ---------------------------------------------------------------------------
+# =============================================================================
+# LLM PHRASING
+#
+# This is the ONLY place where the LLM is used. It receives a plain English
+# instruction (e.g., "Ask the customer for their name") and must produce
+# ONLY the spoken text. No decisions, no logic, no tool calls.
+# =============================================================================
+
 
 def _llm_phrase(task: str, user_text: str = "", context_info: str = "") -> str:
     """
     Use the LLM solely to phrase a response naturally.
-    The LLM gets a specific task and must produce ONLY the spoken text.
+
+    The LLM receives:
+      - The identity text (from assistant_identity.txt) defining personality
+      - Strict rules to prevent going off-script
+      - A specific instruction (what to say)
+      - Optionally, what the customer just said and extra context
+
+    Args:
+        task: What to say (e.g., "Ask the customer for their phone number")
+        user_text: What the customer just said (for conversational flow)
+        context_info: Extra context (only for tool results, not for questions)
+
+    Returns:
+        Natural language response string ready for TTS
     """
     context_line = f"\nAdditional context: {context_info}" if context_info else ""
-    prompt = f"""You are Bob, a friendly phone receptionist at Gourmet Bistro restaurant.
-Your ONLY job is to say EXACTLY what the instruction tells you to say. Nothing more.
-STRICT RULES:
-- Do NOT mention any technical details, tools, systems, or internal processes.
-- Do NOT ask for information that the instruction does NOT tell you to ask for.
-- Do NOT summarize or confirm details that the instruction does NOT tell you to confirm.
-- Do NOT invent, assume, or guess any data (like guest count, dates, times).
-- Keep it to 1-2 short sentences maximum.
-- Respond with ONLY the spoken text — nothing else.
+
+    # Build the prompt using the identity file + strict guardrails
+    prompt = f"""{_IDENTITY_TEXT}
 
 Instruction: {task}
 {f'Customer just said: {user_text}' if user_text else ''}{context_line}
 Bob:"""
 
+    # Call the LLM (non-streaming, single response)
     response = call_once(prompt)
 
-    # Safety: strip any technical leakage
+    # Safety filter: strip any technical content that might have leaked through
     response = re.sub(r"TOOL_CALL.*", "", response, flags=re.DOTALL)
     response = re.sub(r"TOOL_RESULT.*", "", response, flags=re.DOTALL)
     response = re.sub(r"\{.*?\"tool\".*?\}", "", response, flags=re.DOTALL)
     return response.strip()
 
 
-# ---------------------------------------------------------------------------
-# MAIN ENGINE
-# ---------------------------------------------------------------------------
+# =============================================================================
+# MAIN ENGINE — process_turn()
+#
+# This is called once per user turn. It runs in two phases:
+#
+# PHASE 1 — PARSE & TRANSITION:
+#   Based on the current state, extract the expected data from user input
+#   using the rule-based parsers, then advance to the next state.
+#
+# PHASE 2 — ACT:
+#   Execute the new state's action (ask a question, call a tool, etc.)
+#   using the LLM for natural language phrasing.
+# =============================================================================
+
 
 def process_turn(ctx: ConversationContext, user_text: str,
                  on_sentence: Callable[[str], None]) -> str:
     """
     Process one turn of the conversation.
 
-    1. Uses the state machine to decide what to do
-    2. Extracts data from user_text if needed
-    3. Calls tools if the state machine says so
-    4. Uses LLM to phrase the response
-    5. Advances the state
-    6. Returns the full response text
+    Args:
+        ctx: Current conversation state and collected data
+        user_text: What the user just said (transcribed by Whisper)
+        on_sentence: Callback to send each sentence to TTS
 
-    on_sentence is called with each sentence chunk for TTS.
+    Returns:
+        The full response text (for logging)
     """
 
     # =====================================================================
-    # PHASE 1: Extract data from user input based on current state
+    # PHASE 1: Parse user input and transition to next state
     # =====================================================================
 
     if ctx.state == State.GREETING:
-        # First turn — check if user already stated intent + some data
+        # First user turn after greeting — try to detect intent
         intent = _detect_intent(user_text)
         if intent != "unknown":
             ctx.intent = intent
-            # Try to extract any data they might have given upfront
+            # User might have given extra info upfront (e.g., "book for 4 tomorrow")
             _extract_inline_data(ctx, user_text)
+            # Jump to the first state that still needs data
             ctx.state = _next_state_for_intent(ctx)
         else:
+            # Couldn't understand intent — will ask them to clarify
             ctx.state = State.IDENTIFY_INTENT
 
     elif ctx.state == State.IDENTIFY_INTENT:
+        # Second attempt to detect intent
         intent = _detect_intent(user_text)
         if intent != "unknown":
             ctx.intent = intent
             _extract_inline_data(ctx, user_text)
             ctx.state = _next_state_for_intent(ctx)
         else:
-            # Ask again
+            # Still can't understand — ask again
             response = _llm_phrase(
                 "You didn't understand what the customer wants. "
                 "Politely ask if they'd like to make a reservation, modify one, or cancel one.",
@@ -381,12 +517,13 @@ def process_turn(ctx: ConversationContext, user_text: str,
             _speak(response, on_sentence)
             return response
 
+    # --- BOOKING FLOW: Parse each piece of data ---
+
     elif ctx.state == State.ASK_NAME:
         name = _parse_name_from_text(user_text)
         if name:
             ctx.name = name
-            # Check if they gave extra data in the same sentence
-            _extract_inline_data(ctx, user_text)
+            _extract_inline_data(ctx, user_text)  # Check for bonus data in same sentence
             ctx.state = _advance_booking_state(ctx)
         else:
             response = _llm_phrase("You didn't catch the name. Politely ask again for their full name.", user_text)
@@ -397,7 +534,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
         phone = _parse_phone_from_text(user_text)
         if phone:
             ctx.phone = phone
-            # Do NOT call _extract_inline_data here - numbers in this context are phone digits, not guest counts
+            # Do NOT extract other data here — digits are phone digits, not guest counts!
             ctx.state = _advance_booking_state(ctx)
         else:
             response = _llm_phrase("You didn't catch the phone number. Politely ask again.", user_text)
@@ -408,7 +545,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
         date = _parse_date_from_text(user_text)
         if date:
             ctx.date = date
-            # Also extract time and guests if mentioned in the same sentence
+            # User might say "tomorrow at 7pm" — extract time too
             if not ctx.time:
                 ctx.time = _parse_time_from_text(user_text)
             if not ctx.guests:
@@ -439,12 +576,14 @@ def process_turn(ctx: ConversationContext, user_text: str,
             _speak(response, on_sentence)
             return response
 
+    # --- CONFIRMATION: Customer says yes/no or corrects details ---
+
     elif ctx.state == State.CONFIRM_RESERVATION:
         if _is_affirmative(user_text):
+            # Customer confirmed — proceed to execute
             ctx.state = State.EXECUTE_RESERVATION
         else:
-            # Customer might be correcting a specific field rather than saying "no"
-            # Try to extract any corrections from their response
+            # Customer wants to correct something — try to extract what
             corrected = False
 
             new_guests = _parse_guests_from_text(user_text)
@@ -464,7 +603,6 @@ def process_turn(ctx: ConversationContext, user_text: str,
 
             new_name = _parse_name_from_text(user_text)
             if new_name and not new_guests and not new_date and not new_time:
-                # Only update name if nothing else was parsed (to avoid misinterpreting)
                 ctx.name = new_name
                 corrected = True
 
@@ -472,7 +610,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
                 # Re-confirm with updated details
                 ctx.state = State.CONFIRM_RESERVATION
             else:
-                # Couldn't understand the correction — ask what to change
+                # Couldn't parse the correction — ask what to change
                 response = _llm_phrase(
                     "The customer wants to change something about the reservation but you're not sure what. "
                     "Ask them specifically what they'd like to correct: the name, date, time, or number of guests?",
@@ -482,10 +620,13 @@ def process_turn(ctx: ConversationContext, user_text: str,
                 _speak(response, on_sentence)
                 return response
 
+    # --- MODIFY / CANCEL / LOOKUP FLOWS ---
+
     elif ctx.state in (State.MODIFY_ASK_PHONE, State.CANCEL_ASK_PHONE, State.LOOKUP_ASK_PHONE):
         phone = _parse_phone_from_text(user_text)
         if phone:
             ctx.phone = phone
+            # Advance to the next state for each flow
             if ctx.state == State.MODIFY_ASK_PHONE:
                 ctx.state = State.MODIFY_ASK_CHANGES
             elif ctx.state == State.CANCEL_ASK_PHONE:
@@ -498,7 +639,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
             return response
 
     elif ctx.state == State.MODIFY_ASK_CHANGES:
-        # Try to extract what they want to change
+        # Extract what the customer wants to change
         new_date = _parse_date_from_text(user_text)
         new_time = _parse_time_from_text(user_text)
         new_guests = _parse_guests_from_text(user_text)
@@ -520,19 +661,24 @@ def process_turn(ctx: ConversationContext, user_text: str,
         if _is_affirmative(user_text):
             ctx.state = State.EXECUTE_CANCEL
         else:
-            response = _llm_phrase("The customer decided not to cancel. Say that's fine and ask if there's anything else.", user_text)
+            response = _llm_phrase(
+                "The customer decided not to cancel. Say that's fine and ask if there's anything else.",
+                user_text
+            )
             _speak(response, on_sentence)
             ctx.state = State.ANYTHING_ELSE
             return response
 
+    # --- ANYTHING_ELSE: After completing an operation ---
+
     elif ctx.state == State.ANYTHING_ELSE:
         if _is_negative(user_text):
-            ctx.state = State.DONE
+            ctx.state = State.DONE  # Customer is done, say goodbye
         else:
-            # They want something else — detect intent
+            # They want something else — detect new intent
             intent = _detect_intent(user_text)
             if intent != "unknown":
-                ctx.reset_flow()
+                ctx.reset_flow()  # Clear all previous data
                 ctx.intent = intent
                 _extract_inline_data(ctx, user_text)
                 ctx.state = _next_state_for_intent(ctx)
@@ -549,10 +695,12 @@ def process_turn(ctx: ConversationContext, user_text: str,
     # PHASE 2: Execute the current state's action
     # =====================================================================
 
+    # Get the instruction for the current state (what action to take)
     instruction = get_state_instruction(ctx)
     action = instruction["action"]
 
     if action == "tool_call":
+        # === Call a database tool ===
         tool_name = instruction["tool"]
         tool_args = instruction["tool_args"]
 
@@ -562,8 +710,9 @@ def process_turn(ctx: ConversationContext, user_text: str,
 
         ctx.last_tool_result = result
 
-        # Check if tool succeeded
+        # Check if the tool call succeeded or failed
         if result.startswith("ERROR") or result.startswith("INCOMPLETE"):
+            # Tool failed — tell customer in a friendly way
             response = _llm_phrase(
                 f"Something went wrong with the reservation. Tell the customer in a friendly way: {result}",
                 context_info=ctx.collected_summary()
@@ -571,28 +720,28 @@ def process_turn(ctx: ConversationContext, user_text: str,
             _speak(response, on_sentence)
             return response
         else:
-            # Success — phrase the result naturally
+            # Tool succeeded — tell customer the good news
             response = _llm_phrase(
                 f"The operation was successful. Tell the customer the good news based on this result: {result}. "
                 f"Then ask if there's anything else you can help with.",
                 context_info=ctx.collected_summary()
             )
             _speak(response, on_sentence)
-            ctx.state = State.ANYTHING_ELSE
+            ctx.state = State.ANYTHING_ELSE  # After success, ask if they need more
             return response
 
     elif action == "ask" or action == "respond":
+        # === Use LLM to phrase a question or statement ===
         response = _llm_phrase(instruction["llm_task"], user_text)
         _speak(response, on_sentence)
 
-        # If this is DONE state, we're finished
         if ctx.state == State.DONE:
-            pass  # conversation over
+            pass  # Conversation is over, main.py will reset
 
         return response
 
     elif action == "extract":
-        # This shouldn't normally be reached as we handle extraction in Phase 1
+        # Fallback for extract action (shouldn't normally reach here)
         response = _llm_phrase("Ask the customer how you can help them today.", user_text)
         _speak(response, on_sentence)
         return response
@@ -600,12 +749,20 @@ def process_turn(ctx: ConversationContext, user_text: str,
     return ""
 
 
-# ---------------------------------------------------------------------------
-# HELPERS
-# ---------------------------------------------------------------------------
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+
 
 def _extract_inline_data(ctx: ConversationContext, text: str):
-    """Try to extract any reservation data mentioned in the text."""
+    """
+    Try to extract ALL reservation data from a single user message.
+
+    Called when the user might give multiple pieces of info at once,
+    e.g., "Book a table for 4 people tomorrow at 7pm"
+
+    Only fills fields that are still None (doesn't overwrite).
+    """
     if not ctx.name:
         ctx.name = _parse_name_from_text(text)
     if not ctx.phone:
@@ -619,7 +776,12 @@ def _extract_inline_data(ctx: ConversationContext, text: str):
 
 
 def _next_state_for_intent(ctx: ConversationContext) -> State:
-    """Given the intent, determine the first state to go to."""
+    """
+    Given the detected intent, determine the first state to go to.
+
+    For booking: goes to the first missing field.
+    For modify/cancel/lookup: goes to phone collection (or skips if already known).
+    """
     if ctx.intent == "book":
         return _advance_booking_state(ctx)
     elif ctx.intent == "modify":
@@ -638,7 +800,13 @@ def _next_state_for_intent(ctx: ConversationContext) -> State:
 
 
 def _advance_booking_state(ctx: ConversationContext) -> State:
-    """Determine the next missing field in the booking flow."""
+    """
+    Determine the next missing field in the booking flow.
+
+    Checks fields in order: name → phone → date → time → guests.
+    Returns the first state whose data is still missing.
+    If all fields are filled, returns CONFIRM_RESERVATION.
+    """
     if not ctx.name:
         return State.ASK_NAME
     if not ctx.phone:
@@ -653,7 +821,12 @@ def _advance_booking_state(ctx: ConversationContext) -> State:
 
 
 def _speak(text: str, on_sentence: Callable[[str], None]):
-    """Split text into sentences and send to TTS."""
+    """
+    Split text into sentences and send each to TTS.
+
+    The TTS system works sentence-by-sentence for lower latency
+    (first sentence plays while the rest are being processed).
+    """
     sentences = re.split(r'(?<=[.!?])\s+', text.strip())
     for sentence in sentences:
         sentence = sentence.strip()

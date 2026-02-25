@@ -1,6 +1,4 @@
 """
-conversation_state.py
-
 Hybrid state machine for restaurant reservation conversations.
 The state machine controls WHAT happens (logic, tool calls, data collection).
 The LLM only controls HOW things are said (natural language phrasing).
@@ -11,6 +9,8 @@ from typing import Optional, Dict, Any
 
 
 class State(Enum):
+    """All possible conversation states."""
+
     GREETING = "greeting"
     IDENTIFY_INTENT = "identify_intent"
     # --- New reservation flow ---
@@ -19,19 +19,23 @@ class State(Enum):
     ASK_DATE = "ask_date"
     ASK_TIME = "ask_time"
     ASK_GUESTS = "ask_guests"
-    CONFIRM_RESERVATION = "confirm_reservation"
-    EXECUTE_RESERVATION = "execute_reservation"
+    CONFIRM_RESERVATION = "confirm_reservation" # All data collected, confirm with customer
+    EXECUTE_RESERVATION = "execute_reservation" # Customer confirmed, call the DB tool
+
     # --- Modify flow ---
     MODIFY_ASK_PHONE = "modify_ask_phone"
     MODIFY_ASK_CHANGES = "modify_ask_changes"
     EXECUTE_MODIFY = "execute_modify"
+
     # --- Cancel flow ---
     CANCEL_ASK_PHONE = "cancel_ask_phone"
     CONFIRM_CANCEL = "confirm_cancel"
     EXECUTE_CANCEL = "execute_cancel"
+
     # --- Lookup flow ---
     LOOKUP_ASK_PHONE = "lookup_ask_phone"
     EXECUTE_LOOKUP = "execute_lookup"
+
     # --- Common ---
     DONE = "done"
     ANYTHING_ELSE = "anything_else"
@@ -166,6 +170,7 @@ def get_state_instruction(ctx: ConversationContext) -> Dict[str, Any]:
         }
 
     elif state == State.EXECUTE_RESERVATION:
+        # Split full name into first/last for the database
         name_parts = (ctx.name or "").strip().split(None, 1)
         first_name = name_parts[0] if len(name_parts) >= 1 else ""
         last_name = name_parts[1] if len(name_parts) >= 2 else ""

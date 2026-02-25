@@ -1,4 +1,10 @@
-# vad.py
+"""
+Voice Activity Detection
+
+Determines when the user starts and stops speaking by analyzing audio frames from the microphone queue.
+Flow:  audio_queue (from AudioInput) → vad_collector → yields speech_bytes → ASR
+"""
+
 import collections
 import webrtcvad
 
