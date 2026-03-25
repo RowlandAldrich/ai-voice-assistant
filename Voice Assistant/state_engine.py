@@ -32,6 +32,8 @@ from datetime import datetime, timedelta
 
 from conversation_state import State, ConversationContext, get_state_instruction
 from tools import dispatch_tool
+from parsers import parse_date, parse_time, parse_guests, parse_phone, parse_name
+from classifiers import is_affirmative, is_negative, detect_intent, detect_modify_fields
 from llm import call_once
 from config import IDENTITY_PATH
 
@@ -53,369 +55,12 @@ def _load_identity() -> str:
 _IDENTITY_TEXT = _load_identity()
 
 # =============================================================================
-# RULE-BASED PARSERS
-#
-# These extract structured data from natural language WITHOUT using the LLM.
-# They use regex patterns and heuristics. This is intentional:
-#   - Deterministic: same input always gives same output
-#   - Fast: no LLM call needed
-#   - Reliable: no hallucination possible
-#   - Debuggable: easy to see why a parse failed
-#
-# Each parser returns the extracted value or None if it couldn't parse.
-# =============================================================================
-
-
-def _parse_date_from_text(text: str) -> Optional[str]:
-    """
-    Extract a date from natural language and return as YYYY-MM-DD string.
-
-    Handles:
-      - Direct format: "2026-06-15"
-      - Relative: "today", "tomorrow"
-      - Day names: "Friday", "next Monday"
-      - Month + day: "June 6", "6th of June", "June 6th"
-
-    Returns None if no date pattern is found.
-    """
-    text_lower = text.lower().strip()
-
-    # === Direct YYYY-MM-DD format ===
-    match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
-    if match:
-        return match.group(1)
-
-    today = datetime.now()
-
-    # === Relative dates ===
-    if "today" in text_lower:
-        return today.strftime("%Y-%m-%d")
-
-    if "tomorrow" in text_lower:
-        return (today + timedelta(days=1)).strftime("%Y-%m-%d")
-
-    # === Day names: "Monday", "Friday", etc. ===
-    # Always resolves to the NEXT occurrence of that day
-    day_names = {
-        "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
-        "friday": 4, "saturday": 5, "sunday": 6
-    }
-    for day_name, day_num in day_names.items():
-        if day_name in text_lower:
-            days_ahead = day_num - today.weekday()
-            if days_ahead <= 0:       # If that day already passed this week
-                days_ahead += 7       # Jump to next week
-            return (today + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
-
-    # === Month + Day format ===
-    months = {
-        "january": 1, "february": 2, "march": 3, "april": 4,
-        "may": 5, "june": 6, "july": 7, "august": 8,
-        "september": 9, "october": 10, "november": 11, "december": 12
-    }
-    for month_name, month_num in months.items():
-        # Pattern: "June 6" or "June 6th"
-        pattern = rf"{month_name}\s+(\d{{1,2}})"
-        m = re.search(pattern, text_lower)
-        if m:
-            day = int(m.group(1))
-            year = today.year
-            try:
-                d = datetime(year, month_num, day)
-                if d < today:                    # If date is in the past
-                    d = datetime(year + 1, month_num, day)  # Assume next year
-                return d.strftime("%Y-%m-%d")
-            except ValueError:
-                pass  # Invalid date (e.g., Feb 30)
-
-        # Pattern: "6th of June" or "6 June"
-        pattern = rf"(\d{{1,2}})\s*(?:st|nd|rd|th)?\s*(?:of\s+)?{month_name}"
-        m = re.search(pattern, text_lower)
-        if m:
-            day = int(m.group(1))
-            year = today.year
-            try:
-                d = datetime(year, month_num, day)
-                if d < today:
-                    d = datetime(year + 1, month_num, day)
-                return d.strftime("%Y-%m-%d")
-            except ValueError:
-                pass
-
-    return None
-
-
-def _parse_time_from_text(text: str) -> Optional[str]:
-    """
-    Extract a time from natural language and return as HH:MM (24h) string.
-
-    Handles:
-      - Direct: "7:30", "7:30 PM"
-      - Hour + period: "3 pm", "3pm", "3 p.m."
-      - Words: "noon", "midnight"
-      - Contextual: "at 7" (assumes PM for restaurant context)
-
-    Returns None if no time pattern is found.
-    """
-    text_lower = text.lower().strip()
-
-    # === HH:MM format (with optional AM/PM after) ===
-    match = re.search(r"\b(\d{1,2}):(\d{2})\b", text)
-    if match:
-        h, m = int(match.group(1)), int(match.group(2))
-        # Check for AM/PM after the time
-        after = text_lower[match.end():]
-        if "pm" in after or "p.m" in after:
-            if h < 12:
-                h += 12    # 3:30 PM → 15:30
-        elif "am" in after or "a.m" in after:
-            if h == 12:
-                h = 0      # 12:00 AM → 00:00
-        return f"{h:02d}:{m:02d}"
-
-    # === Hour + AM/PM: "3 pm", "3pm", "3 p.m." ===
-    match = re.search(r"\b(\d{1,2})\s*(?:o'?clock)?\s*(am|pm|a\.m\.?|p\.m\.?)", text_lower)
-    if match:
-        h = int(match.group(1))
-        period = match.group(2)
-        if "p" in period and h < 12:
-            h += 12      # 3 PM → 15:00
-        elif "a" in period and h == 12:
-            h = 0        # 12 AM → 00:00
-        return f"{h:02d}:00"
-
-    # === Special words ===
-    if "noon" in text_lower:
-        return "12:00"
-    if "midnight" in text_lower:
-        return "00:00"
-
-    # === "at 7", "at 8" — bare number after "at", assume PM for restaurant ===
-    match = re.search(r"\bat\s+(\d{1,2})\b", text_lower)
-    if match:
-        h = int(match.group(1))
-        if 1 <= h <= 11:     # Dinner hours — assume PM
-            h += 12
-        return f"{h:02d}:00"
-
-    return None
-
-
-def _parse_guests_from_text(text: str) -> Optional[int]:
-    """
-    Extract the number of guests from natural language.
-
-    Handles:
-      - "4 people", "4 guests", "4 persons"
-      - "table for 4", "party of 4"
-      - "guest number is 3" (but NOT "phone number is 3")
-      - Word numbers: "two", "three", "four" (with word boundaries)
-      - Bare short input: "4", "just 2"
-
-    Returns None if no guest count is found.
-    """
-    text_lower = text.lower().strip()
-
-    # Remove leading filler words that don't carry meaning
-    text_lower = re.sub(
-        r"^(?:yes|yeah|yep|yup|sure|ok|okay|so|well|right|no|not|nope)[,.\s!]*",
-        "", text_lower
-    ).strip()
-
-    # === Pattern: "4 people", "4 guests", "4 persons" ===
-    match = re.search(r"\b(\d{1,2})\s*(?:people|guests|persons|diners)", text_lower)
-    if match:
-        return int(match.group(1))
-
-    # === Pattern: "for 4", "of 4" (as in "table for 4", "party of 4") ===
-    match = re.search(r"(?:for|of)\s+(\d{1,2})\b", text_lower)
-    if match:
-        return int(match.group(1))
-
-    # === Pattern: "guest number is 3", "will be 3", etc. ===
-    # IMPORTANT: Exclude "phone number is X" to prevent phone digits
-    # from being parsed as guest count
-    if not re.search(r"\bphone\b", text_lower):
-        match = re.search(
-            r"(?:guest|guests|number|party|will be|should be|it's|is)\s+(?:is\s+|of\s+|:?\s*)(\d{1,2})\b",
-            text_lower
-        )
-        if match:
-            return int(match.group(1))
-
-    # === Word numbers: "two", "three", etc. ===
-    # Uses \b word boundary to prevent "phone" matching "one"
-    word_nums = {
-        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-        "eleven": 11, "twelve": 12
-    }
-    for word, num in word_nums.items():
-        if re.search(rf"\b{word}\b", text_lower):
-            return num
-
-    # === Bare number (only for very short inputs like "4" or "just 2") ===
-    # Do NOT match in longer sentences (could be phone, date, etc.)
-    words = text_lower.split()
-    if len(words) <= 3:
-        match = re.search(r"\b(\d{1,2})\b", text_lower)
-        if match:
-            val = int(match.group(1))
-            if 1 <= val <= 20:  # Reasonable guest count range
-                return val
-
-    return None
-
-
-def _parse_phone_from_text(text: str) -> Optional[str]:
-    """
-    Extract a phone number from natural language.
-
-    Strips filler words, then looks for the longest sequence of digits
-    (with optional separators like dashes, spaces, parentheses).
-    Requires at least 3 digits to be considered a valid phone number.
-
-    Returns the phone number string or None.
-    """
-    # Remove leading filler words
-    cleaned = re.sub(
-        r"^(?:yes|yeah|yep|yup|sure|ok|okay|so|well|right)[,.\s!]*",
-        "", text, flags=re.IGNORECASE
-    ).strip()
-
-    # Remove common phone-introduction phrases
-    cleaned = re.sub(r"(?i)\b(my|phone|number|is|it's|its|it|the)\b", "", cleaned).strip()
-
-    # Find all digit sequences (may include separators)
-    digits = re.findall(r"[\d\-\s\+\(\)]+", cleaned)
-    if digits:
-        # Take the longest sequence (most likely the full phone number)
-        longest = max(digits, key=len).strip()
-        # Require at least 3 actual digits
-        if len(re.sub(r"\D", "", longest)) >= 3:
-            return longest
-
-    return None
-
-
-def _parse_name_from_text(text: str) -> Optional[str]:
-    """
-    Extract a person's name from natural language.
-
-    Three-step process:
-      1. Strip filler words ("yes", "well", "ok", etc.)
-      2. Strip name-introduction prefixes ("my name is", "I'm", etc.)
-      3. Check if remaining text looks like a name (1-4 words, no reservation keywords)
-
-    Returns the name string or None.
-    """
-    text = text.strip()
-
-    # Step 1: Remove leading filler words (yes, yeah, sure, so, well, ok, etc.)
-    text = re.sub(
-        r"^(?:yes|yeah|yep|yup|sure|ok|okay|so|well|right|hi|hello|hey)"
-        r"[,.\s!]*",
-        "", text, flags=re.IGNORECASE
-    ).strip()
-
-    # Step 2: Remove common name-introduction prefixes (longest first to avoid partial matches)
-    for prefix in [
-        "my full name is", "my name is", "the name is",
-        "that's correct it's", "it is indeed", "it's indeed",
-        "it is", "it's", "its",
-        "i'm", "i am",
-        "this is", "call me",
-        "indeed",
-    ]:
-        if text.lower().startswith(prefix):
-            text = text[len(prefix):].strip()
-            break
-
-    # Step 3: Remove trailing punctuation
-    text = text.rstrip(".,!?")
-
-    # Step 4: Validate — a name should be 1-4 words and NOT contain reservation keywords
-    words = text.split()
-    if 1 <= len(words) <= 4:
-        # Reject if it looks like a reservation request, not a name
-        reject_words = {"table", "book", "reserve", "reservation", "cancel", "modify",
-                        "please", "thanks", "thank", "for", "at", "on", "tomorrow",
-                        "tonight", "today", "people", "guests", "persons"}
-        if any(w.lower() in reject_words for w in words):
-            return None
-        return text.strip()
-
-    return None
-
-
-# =============================================================================
-# SIMPLE CLASSIFIERS
-# These determine yes/no responses and user intent without LLM.
-# =============================================================================
-
-
-def _is_affirmative(text: str) -> bool:
-    """Check if user response is affirmative (yes, correct, sure, etc.)."""
-    affirm = {"yes", "yeah", "yep", "yup", "correct", "right", "sure", "absolutely",
-              "that's right", "that's correct", "sounds good", "perfect", "ok", "okay",
-              "confirmed", "confirm", "go ahead", "do it", "please", "yes please"}
-    text_lower = text.lower().strip().rstrip(".,!?")
-    return text_lower in affirm or text_lower.startswith("yes")
-
-
-def _is_negative(text: str) -> bool:
-    """Check if user response is negative (no, nope, goodbye, etc.)."""
-    neg = {"no", "nope", "nah", "wrong", "incorrect", "not right", "cancel",
-           "no thanks", "no thank you", "that's all", "nothing", "i'm good",
-           "nothing else", "that's it", "goodbye", "bye"}
-    text_lower = text.lower().strip().rstrip(".,!?")
-    return text_lower in neg or text_lower.startswith("no")
-
-
-def _detect_intent(text: str) -> str:
-    """
-    Detect user intent from keywords. Returns: book, modify, cancel, lookup, unknown.
-
-    Uses keyword matching (not LLM) for reliability and speed.
-    Cancel is checked first because "cancel my reservation" contains "reservation"
-    which would also match booking keywords.
-    """
-    text_lower = text.lower()
-
-    book_keywords = ["book", "reserve", "reservation", "table for", "make a reservation",
-                     "new reservation", "i'd like to book", "i want to book",
-                     "i would like to book", "i'd like a table", "book a table"]
-    modify_keywords = ["change", "modify", "update", "move", "reschedule",
-                       "different time", "different date", "change my reservation"]
-    cancel_keywords = ["cancel", "delete", "remove", "cancel my reservation"]
-    lookup_keywords = ["check", "look up", "find", "what time", "when is",
-                       "do i have", "my reservation", "check my reservation"]
-
-    # Check cancel FIRST (contains "reservation" which would match book)
-    for kw in cancel_keywords:
-        if kw in text_lower:
-            return "cancel"
-    for kw in modify_keywords:
-        if kw in text_lower:
-            return "modify"
-    for kw in lookup_keywords:
-        if kw in text_lower:
-            return "lookup"
-    for kw in book_keywords:
-        if kw in text_lower:
-            return "book"
-
-    return "unknown"
-
-
-# =============================================================================
 # LLM PHRASING
 #
 # This is the ONLY place where the LLM is used. It receives a plain English
 # instruction (e.g., "Ask the customer for their name") and must produce
 # ONLY the spoken text. No decisions, no logic, no tool calls.
 # =============================================================================
-
 
 def _llm_phrase(task: str, user_text: str = "", context_info: str = "") -> str:
     """
@@ -489,7 +134,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
 
     if ctx.state == State.GREETING:
         # First user turn after greeting — try to detect intent
-        intent = _detect_intent(user_text)
+        intent = detect_intent(user_text)
         if intent != "unknown":
             ctx.intent = intent
             # User might have given extra info upfront (e.g., "book for 4 tomorrow")
@@ -502,7 +147,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
 
     elif ctx.state == State.IDENTIFY_INTENT:
         # Second attempt to detect intent
-        intent = _detect_intent(user_text)
+        intent = detect_intent(user_text)
         if intent != "unknown":
             ctx.intent = intent
             _extract_inline_data(ctx, user_text)
@@ -520,7 +165,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
     # --- BOOKING FLOW: Parse each piece of data ---
 
     elif ctx.state == State.ASK_NAME:
-        name = _parse_name_from_text(user_text)
+        name = parse_name(user_text)
         if name:
             ctx.name = name
             _extract_inline_data(ctx, user_text)  # Check for bonus data in same sentence
@@ -531,7 +176,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
             return response
 
     elif ctx.state == State.ASK_PHONE:
-        phone = _parse_phone_from_text(user_text)
+        phone = parse_phone(user_text)
         if phone:
             ctx.phone = phone
             # Do NOT extract other data here — digits are phone digits, not guest counts!
@@ -542,14 +187,14 @@ def process_turn(ctx: ConversationContext, user_text: str,
             return response
 
     elif ctx.state == State.ASK_DATE:
-        date = _parse_date_from_text(user_text)
+        date = parse_date(user_text)
         if date:
             ctx.date = date
             # User might say "tomorrow at 7pm" — extract time too
             if not ctx.time:
-                ctx.time = _parse_time_from_text(user_text)
+                ctx.time = parse_time(user_text)
             if not ctx.guests:
-                ctx.guests = _parse_guests_from_text(user_text)
+                ctx.guests = parse_guests(user_text)
             ctx.state = _advance_booking_state(ctx)
         else:
             response = _llm_phrase("You didn't understand the date. Politely ask again for the date.", user_text)
@@ -557,7 +202,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
             return response
 
     elif ctx.state == State.ASK_TIME:
-        time_str = _parse_time_from_text(user_text)
+        time_str = parse_time(user_text)
         if time_str:
             ctx.time = time_str
             ctx.state = _advance_booking_state(ctx)
@@ -567,7 +212,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
             return response
 
     elif ctx.state == State.ASK_GUESTS:
-        guests = _parse_guests_from_text(user_text)
+        guests = parse_guests(user_text)
         if guests:
             ctx.guests = guests
             ctx.state = State.CONFIRM_RESERVATION
@@ -579,29 +224,29 @@ def process_turn(ctx: ConversationContext, user_text: str,
     # --- CONFIRMATION: Customer says yes/no or corrects details ---
 
     elif ctx.state == State.CONFIRM_RESERVATION:
-        if _is_affirmative(user_text):
+        if is_affirmative(user_text):
             # Customer confirmed — proceed to execute
             ctx.state = State.EXECUTE_RESERVATION
         else:
             # Customer wants to correct something — try to extract what
             corrected = False
 
-            new_guests = _parse_guests_from_text(user_text)
+            new_guests = parse_guests(user_text)
             if new_guests:
                 ctx.guests = new_guests
                 corrected = True
 
-            new_date = _parse_date_from_text(user_text)
+            new_date = parse_date(user_text)
             if new_date:
                 ctx.date = new_date
                 corrected = True
 
-            new_time = _parse_time_from_text(user_text)
+            new_time = parse_time(user_text)
             if new_time:
                 ctx.time = new_time
                 corrected = True
 
-            new_name = _parse_name_from_text(user_text)
+            new_name = parse_name(user_text)
             if new_name and not new_guests and not new_date and not new_time:
                 ctx.name = new_name
                 corrected = True
@@ -623,7 +268,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
     # --- MODIFY / CANCEL / LOOKUP FLOWS ---
 
     elif ctx.state in (State.MODIFY_ASK_PHONE, State.CANCEL_ASK_PHONE, State.LOOKUP_ASK_PHONE):
-        phone = _parse_phone_from_text(user_text)
+        phone = parse_phone(user_text)
         if phone:
             ctx.phone = phone
             # Advance to the next state for each flow
@@ -640,9 +285,9 @@ def process_turn(ctx: ConversationContext, user_text: str,
 
     elif ctx.state == State.MODIFY_ASK_CHANGES:
         # Extract what the customer wants to change
-        new_date = _parse_date_from_text(user_text)
-        new_time = _parse_time_from_text(user_text)
-        new_guests = _parse_guests_from_text(user_text)
+        new_date = parse_date(user_text)
+        new_time = parse_time(user_text)
+        new_guests = parse_guests(user_text)
         if new_date or new_time or new_guests:
             ctx.new_date = new_date
             ctx.new_time = new_time
@@ -650,7 +295,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
             ctx.state = State.CONFIRM_MODIFY
         else:
 
-            fields = _detect_modify_fields(user_text)
+            fields = detect_modify_fields(user_text)
             if fields:
                 ctx.modify_fields = fields
                 ctx.state = _next_modify_field_state(ctx)
@@ -665,7 +310,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
     
 
     elif ctx.state == State.MODIFY_ASK_NEW_DATE:
-        new_date = _parse_date_from_text(user_text)
+        new_date = parse_date(user_text)
         if new_date:
             ctx.new_date = new_date
             # Check if there are more fields to change
@@ -677,7 +322,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
 
 
     elif ctx.state == State.MODIFY_ASK_NEW_TIME:
-        new_time = _parse_time_from_text(user_text)
+        new_time = parse_time(user_text)
         if new_time:
             ctx.new_time = new_time
             ctx.state = _next_modify_field_state(ctx)
@@ -688,7 +333,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
 
 
     elif ctx.state == State.MODIFY_ASK_NEW_GUESTS:
-        new_guests = _parse_guests_from_text(user_text)
+        new_guests = parse_guests(user_text)
         if new_guests:
             ctx.new_guests = new_guests
             ctx.state = _next_modify_field_state(ctx)
@@ -699,14 +344,14 @@ def process_turn(ctx: ConversationContext, user_text: str,
 
 
     elif ctx.state == State.CONFIRM_MODIFY:
-        if _is_affirmative(user_text):
+        if is_affirmative(user_text):
             ctx.state = State.EXECUTE_MODIFY
         else:
             # Customer wants to correct — try to parse new values from their response
             corrected = False
-            new_date = _parse_date_from_text(user_text)
-            new_time = _parse_time_from_text(user_text)
-            new_guests = _parse_guests_from_text(user_text)
+            new_date = parse_date(user_text)
+            new_time = parse_time(user_text)
+            new_guests = parse_guests(user_text)
  
             if new_date:
                 ctx.new_date = new_date
@@ -733,7 +378,7 @@ def process_turn(ctx: ConversationContext, user_text: str,
 
 
     elif ctx.state == State.CONFIRM_CANCEL:
-        if _is_affirmative(user_text):
+        if is_affirmative(user_text):
             ctx.state = State.EXECUTE_CANCEL
         else:
             response = _llm_phrase(
@@ -747,11 +392,11 @@ def process_turn(ctx: ConversationContext, user_text: str,
     # --- ANYTHING_ELSE: After completing an operation ---
 
     elif ctx.state == State.ANYTHING_ELSE:
-        if _is_negative(user_text):
+        if is_negative(user_text):
             ctx.state = State.DONE  # Customer is done, say goodbye
         else:
             # They want something else — detect new intent
-            intent = _detect_intent(user_text)
+            intent = detect_intent(user_text)
             if intent != "unknown":
                 ctx.reset_flow()  # Clear all previous data
                 ctx.intent = intent
@@ -839,15 +484,15 @@ def _extract_inline_data(ctx: ConversationContext, text: str):
     Only fills fields that are still None (doesn't overwrite).
     """
     if not ctx.name:
-        ctx.name = _parse_name_from_text(text)
+        ctx.name = parse_name(text)
     if not ctx.phone:
-        ctx.phone = _parse_phone_from_text(text)
+        ctx.phone = parse_phone(text)
     if not ctx.date:
-        ctx.date = _parse_date_from_text(text)
+        ctx.date = parse_date(text)
     if not ctx.time:
-        ctx.time = _parse_time_from_text(text)
+        ctx.time = parse_time(text)
     if not ctx.guests:
-        ctx.guests = _parse_guests_from_text(text)
+        ctx.guests = parse_guests(text)
 
 
 def _next_state_for_intent(ctx: ConversationContext) -> State:
@@ -893,27 +538,6 @@ def _advance_booking_state(ctx: ConversationContext) -> State:
     if not ctx.guests:
         return State.ASK_GUESTS
     return State.CONFIRM_RESERVATION
-
-
-def _detect_modify_fields(text: str) -> list:
-    """
-    Detect WHICH fields the user wants to modify from their message.
- 
-    Looks for keywords like "time", "date", "guests"/"people"/"party size".
-    Returns a list like ["time"], ["date", "guests"], etc.
-    Returns empty list if nothing recognized.
-    """
-    text_lower = text.lower()
-    fields = []
- 
-    if any(kw in text_lower for kw in ["date", "day", "when"]):
-        fields.append("date")
-    if any(kw in text_lower for kw in ["time", "hour", "oclock", "o'clock", "earlier", "later"]):
-        fields.append("time")
-    if any(kw in text_lower for kw in ["guest", "people", "person", "persons", "party size", "seats", "how many"]):
-        fields.append("guests")
- 
-    return fields
 
 
 def _next_modify_field_state(ctx: ConversationContext) -> State:
