@@ -25,6 +25,10 @@ class State(Enum):
     # --- Modify flow ---
     MODIFY_ASK_PHONE = "modify_ask_phone"
     MODIFY_ASK_CHANGES = "modify_ask_changes"
+    MODIFY_ASK_NEW_DATE = "modify_ask_new_date"
+    MODIFY_ASK_NEW_TIME = "modify_ask_new_time"
+    MODIFY_ASK_NEW_GUESTS = "modify_ask_new_guests"
+    CONFIRM_MODIFY = "confirm_modify"
     EXECUTE_MODIFY = "execute_modify"
 
     # --- Cancel flow ---
@@ -59,6 +63,7 @@ class ConversationContext:
         self.new_date: Optional[str] = None
         self.new_time: Optional[str] = None
         self.new_guests: Optional[int] = None
+        self.modify_fields: list = [] #which fields the user wants to change: "date", "time" etc.
 
         # Results
         self.last_tool_result: Optional[str] = None
@@ -75,6 +80,7 @@ class ConversationContext:
         self.new_date = None
         self.new_time = None
         self.new_guests = None
+        self.modify_fields = []
         self.last_tool_result = None
         self.confirmed = False
 
@@ -200,6 +206,44 @@ def get_state_instruction(ctx: ConversationContext) -> Dict[str, Any]:
             "llm_task": (
                 "Ask the customer what they'd like to change about their reservation. "
                 "They can change the date, time, or number of guests. Be brief."
+                "They can also tell you the new value directly (e.g. 'change the time to 7 PM', 'I want to change the date to July 28th')."
+            ),
+        }
+
+    elif state == State.MODIFY_ASK_NEW_DATE:
+        return {
+            "action": "ask",
+            "llm_task": "Ask the customer what new date they'd like for their reservation. Be brief.",
+        }
+
+    elif state == State.MODIFY_ASK_NEW_TIME:
+        return {
+            "action": "ask",
+            "llm_task": "Ask the customer what new time they'd like for their reservation. Be brief.",
+        }
+
+
+    elif state == State.MODIFY_ASK_NEW_GUESTS:
+        return {
+            "action": "ask",
+            "llm_task": "Ask the customer how many guests the reservation should be changed to. Be brief.",
+        }
+
+    elif state == State.CONFIRM_MODIFY:
+        changes = []
+        if ctx.new_date:
+            changes.append(f"Date → {ctx.new_date}")
+        if ctx.new_time:
+            changes.append(f"Time → {ctx.new_time}")
+        if ctx.new_guests:
+            changes.append(f"Guests → {ctx.new_guests}")
+        changes_str = ", ".join(changes) if changes else "No changes detected"
+        return {
+            "action": "ask",
+            "llm_task": (
+                f"Confirm the following changes to the reservation (phone: {ctx.phone}):\n"
+                f"  {changes_str}\n"
+                f"Ask the customer if this is correct. Be brief."
             ),
         }
 

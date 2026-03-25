@@ -647,15 +647,90 @@ def process_turn(ctx: ConversationContext, user_text: str,
             ctx.new_date = new_date
             ctx.new_time = new_time
             ctx.new_guests = new_guests
-            ctx.state = State.EXECUTE_MODIFY
+            ctx.state = State.CONFIRM_MODIFY
         else:
-            response = _llm_phrase(
-                "You didn't understand what they want to change. "
-                "Ask again: would they like to change the date, time, or number of guests?",
-                user_text
-            )
+
+            fields = _detect_modify_fields(user_text)
+            if fields:
+                ctx.modify_fields = fields
+                ctx.state = _next_modify_field_state(ctx)
+            else:
+                response = _llm_phrase(
+                    "You didn't understand what they want to change. "
+                    "Ask again: would they like to change the date, time, or number of guests?",
+                    user_text
+                )
+                _speak(response, on_sentence)
+                return response
+    
+
+    elif ctx.state == State.MODIFY_ASK_NEW_DATE:
+        new_date = _parse_date_from_text(user_text)
+        if new_date:
+            ctx.new_date = new_date
+            # Check if there are more fields to change
+            ctx.state = _next_modify_field_state(ctx)
+        else:
+            response = _llm_phrase("You didn't understand the date. Politely ask again for the new date.", user_text)
             _speak(response, on_sentence)
             return response
+
+
+    elif ctx.state == State.MODIFY_ASK_NEW_TIME:
+        new_time = _parse_time_from_text(user_text)
+        if new_time:
+            ctx.new_time = new_time
+            ctx.state = _next_modify_field_state(ctx)
+        else:
+            response = _llm_phrase("You didn't understand the time. Politely ask again for the new time.", user_text)
+            _speak(response, on_sentence)
+            return response
+
+
+    elif ctx.state == State.MODIFY_ASK_NEW_GUESTS:
+        new_guests = _parse_guests_from_text(user_text)
+        if new_guests:
+            ctx.new_guests = new_guests
+            ctx.state = _next_modify_field_state(ctx)
+        else:
+            response = _llm_phrase("You didn't catch the number of guests. Politely ask again.", user_text)
+            _speak(response, on_sentence)
+            return response
+
+
+    elif ctx.state == State.CONFIRM_MODIFY:
+        if _is_affirmative(user_text):
+            ctx.state = State.EXECUTE_MODIFY
+        else:
+            # Customer wants to correct — try to parse new values from their response
+            corrected = False
+            new_date = _parse_date_from_text(user_text)
+            new_time = _parse_time_from_text(user_text)
+            new_guests = _parse_guests_from_text(user_text)
+ 
+            if new_date:
+                ctx.new_date = new_date
+                corrected = True
+            if new_time:
+                ctx.new_time = new_time
+                corrected = True
+            if new_guests:
+                ctx.new_guests = new_guests
+                corrected = True
+ 
+            if corrected:
+                # Re-confirm with corrected values
+                ctx.state = State.CONFIRM_MODIFY
+            else:
+                # Couldn't parse correction — ask what they want to change
+                response = _llm_phrase(
+                    "The customer wants to correct something about the modification but you're not sure what. "
+                    "Ask them what they'd like to change: the date, time, or number of guests?",
+                    user_text
+                )
+                _speak(response, on_sentence)
+                return response
+
 
     elif ctx.state == State.CONFIRM_CANCEL:
         if _is_affirmative(user_text):
@@ -818,6 +893,49 @@ def _advance_booking_state(ctx: ConversationContext) -> State:
     if not ctx.guests:
         return State.ASK_GUESTS
     return State.CONFIRM_RESERVATION
+
+
+def _detect_modify_fields(text: str) -> list:
+    """
+    Detect WHICH fields the user wants to modify from their message.
+ 
+    Looks for keywords like "time", "date", "guests"/"people"/"party size".
+    Returns a list like ["time"], ["date", "guests"], etc.
+    Returns empty list if nothing recognized.
+    """
+    text_lower = text.lower()
+    fields = []
+ 
+    if any(kw in text_lower for kw in ["date", "day", "when"]):
+        fields.append("date")
+    if any(kw in text_lower for kw in ["time", "hour", "oclock", "o'clock", "earlier", "later"]):
+        fields.append("time")
+    if any(kw in text_lower for kw in ["guest", "people", "person", "persons", "party size", "seats", "how many"]):
+        fields.append("guests")
+ 
+    return fields
+
+
+def _next_modify_field_state(ctx: ConversationContext) -> State:
+    """
+    Determine the next state in the modify flow based on which fields
+    still need new values.
+ 
+    Walks through ctx.modify_fields in order (date → time → guests).
+    If a field is in the list but doesn't have a new value yet, returns
+    the corresponding ASK_NEW state.
+    If all requested fields have values, goes to EXECUTE_MODIFY.
+    """
+    for field in ctx.modify_fields:
+        if field == "date" and not ctx.new_date:
+            return State.MODIFY_ASK_NEW_DATE
+        if field == "time" and not ctx.new_time:
+            return State.MODIFY_ASK_NEW_TIME
+        if field == "guests" and not ctx.new_guests:
+            return State.MODIFY_ASK_NEW_GUESTS
+ 
+    # All requested fields have values — confirm
+    return State.CONFIRM_MODIFY
 
 
 def _speak(text: str, on_sentence: Callable[[str], None]):
