@@ -1,6 +1,4 @@
 #Central configuration file for the entire voice assistant system.
-
-
 import os
 
 # --- ASR (Automatic Speech Recognition) - Whisper Settings ---

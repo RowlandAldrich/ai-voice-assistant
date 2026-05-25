@@ -19,8 +19,8 @@ import webrtcvad
 from config import VAD_MODE, RESTAURANT_NAME, ASSISTANT_NAME
 from audio_io import AudioInput
 from vad import vad_collector
-from asr_final import ASR
-from tts_final import TTS
+from asr import ASR
+from tts import TTS
 
 from conversation_state import ConversationContext, State
 from state_engine import process_turn
